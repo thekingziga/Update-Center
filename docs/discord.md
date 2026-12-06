@@ -6,7 +6,7 @@ Two levels — pick one or use both:
 |---|---|---|
 | Notifications (updates, offline, disk, reboots…) | ✅ | ✅ |
 | Approve / Deny buttons for reboots | – (link to the web UI instead) | ✅ |
-| Slash commands `/hosts /status /check /update /reboot /approvals` | – | ✅ |
+| Slash commands `/hosts /status /check /update /reboot /schedule-reboot /poweroff /approvals` | – | ✅ |
 | Setup time | 1 minute | ~5 minutes |
 
 If the bot is configured, notifications go to the bot's channel and the webhook is ignored.
@@ -62,6 +62,8 @@ docker compose logs hub | grep -i discord
 | `/check host:<name>` | Re-check available updates now |
 | `/update host:<name> [security_only]` | Install updates now; result is posted when done |
 | `/reboot host:<name>` | Posts an approval message — press **Approve reboot** to confirm |
+| `/schedule-reboot host:<name> minutes:<N>` | Schedules a one-time reboot in `N` minutes (`0` cancels) |
+| `/poweroff host:<name>` | Posts an approval message — press **Approve shutdown** to power off |
 | `/approvals` | Lists everything waiting for approval, with buttons |
 
 Host names autocomplete while you type.

@@ -21,17 +21,16 @@ Web terminal · updates · reboots · auto-update policies · alerts · Discord 
 You have a few VPSes, a Raspberry Pi and a home server. Update Center lets you manage all of them from one
 web page — and from Discord:
 
-- 🖥️ **Dashboard** — every server at a glance: online status, CPU / RAM / disk, temperature, pending updates, reboot needed.
-- 💻 **Web terminal** — a real root shell in your browser. `htop`, `bashtop`, `vim`, `journalctl -f` — everything works.
-- 📦 **Updates** — see every pending package (security updates flagged); *Update now*, *Security only*, *Update all hosts*.
-- 🔁 **Reboots** — with confirmation, notification when the server is back, alarm if it isn't.
-- ⏰ **Policies per host** — auto-update on chosen days and time, security-only, and what to do when a reboot is needed:
-  **reboot automatically**, **ask me first**, or **never**.
+- 🖥️ **Dashboard & fleet actions** — every server at a glance: online status, tags, CPU / RAM / disk, temperature, pending updates, reboot needed, plus multi-host bulk updates & shell commands.
+- 💻 **Web terminal** — a real root shell in your browser. `htop`, `btop`, `vim`, `journalctl -f` — everything works.
+- 📦 **Updates & holds** — see every pending package (security flagged); *Update now*, *Security only*, *Update selected*, *Hold / Unhold*, *Autoremove*, *Update all hosts*.
+- 🔁 **Reboots & power** — immediate reboot, one-time scheduled reboot, recurring scheduled reboots, maintenance windows (`03:00–05:00`), poweroff, and notifications when the server is back.
+- ⏰ **Rich policies per host** — visual day/time picker or custom 5-field cron, security-only, autoremove, excluded packages, pre/post-update hooks, and reboot behavior (**ask me first**, **maintenance window**, **auto**, or **never**).
 - ✅ **Approvals** — "ask me first" sends you a Discord message with **Approve / Deny** buttons (and a banner in the web UI).
+- ⚙️ **Linux & Docker controls** — manage systemd/OpenRC services (start/stop/restart/enable + `journalctl` logs), Docker containers (start/stop/restart/pull/remove/prune + logs), processes (sort by CPU/RAM + kill), and one-click agent self-update.
 - 🔔 **Alerts** — host offline / back online, disk almost full, new updates, failed upgrades, failed systemd units.
-- 🤖 **Discord bot** — `/hosts`, `/status`, `/check`, `/update`, `/reboot`, `/approvals`.
-- 🧰 **Extras** — run commands with live output and history, top processes, Docker containers, full activity log.
-- 🐧 **Any distro** — apt (Debian, Ubuntu, Raspberry Pi OS), dnf/yum, pacman, zypper, apk.
+- 🤖 **Discord bot** — `/hosts`, `/status`, `/check`, `/update`, `/reboot`, `/schedule-reboot`, `/poweroff`, `/approvals`.
+- 🐧 **Any distro & init** — apt (Debian, Ubuntu, Raspberry Pi OS), dnf/yum, pacman, zypper, apk; systemd, OpenRC, or cron.
 - 🔒 **No open ports on your servers** — agents connect *out* to the hub; works behind NAT/home routers.
 
 ## How it works
@@ -102,9 +101,9 @@ commands to your own user ID. Details: [docs/security.md](docs/security.md).
 
 ## Roadmap
 - [ ] TOTP two-factor login, multiple users with roles
-- [ ] Reboot maintenance windows (upgrade any time, reboot only 03:00–05:00)
-- [ ] Agent self-update from the hub, host groups/tags
-- [ ] Service manager UI (systemd units), journal viewer, Docker controls
+- [x] Reboot maintenance windows & recurring/one-time scheduled reboots
+- [x] Agent self-update from the hub, host groups/tags, fleet bulk actions
+- [x] Service manager UI (systemd/OpenRC), unit log viewer, Docker & process controls
 - [ ] Long-term metrics history, Prometheus export
 - [ ] Telegram / ntfy / e-mail notifications
 

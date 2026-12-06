@@ -33,26 +33,45 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE INDEX IF NOT EXISTS jobs_host ON jobs(host_id, id);
 CREATE INDEX IF NOT EXISTS events_time ON events(id);
 `);
+try { db.exec(`ALTER TABLE hosts ADD COLUMN tags TEXT NOT NULL DEFAULT '[]'`); } catch { /* already added */ }
 
 export const now = () => Date.now();
 
 export const DEFAULT_POLICY = {
-  auto_update: false,     // run upgrades on schedule
-  days: [0, 1, 2, 3, 4, 5, 6], // 0 = Sunday
-  time: '04:00',          // hub local time
+  auto_update: false,            // run upgrades on schedule
+  schedule_mode: 'simple',       // 'simple' (days + time) | 'cron'
+  days: [0, 1, 2, 3, 4, 5, 6],   // 0 = Sunday
+  time: '04:00',                 // hub local time
+  cron: '0 4 * * *',             // 5-field cron (hub local time)
   security_only: false,
-  reboot: 'ask',          // 'auto' | 'ask' | 'never' — applied when an upgrade needs a reboot
-  check_hours: 6,         // how often to refresh the available-updates list
+  autoremove: true,              // run autoremove after full upgrades
+  exclude_packages: [],          // package names skipped/held during upgrades
+  pre_update_cmd: '',            // optional shell hook before upgrade
+  post_update_cmd: '',           // optional shell hook after upgrade
+  reboot: 'ask',                 // 'auto' | 'window' | 'ask' | 'never'
+  reboot_window_start: '03:00',
+  reboot_window_end: '05:00',
+  scheduled_reboot: false,       // recurring standalone reboot schedule
+  reboot_schedule_mode: 'simple',// 'simple' | 'cron'
+  reboot_days: [0],
+  reboot_time: '04:30',
+  reboot_cron: '30 4 * * 0',
+  reboot_only_if_needed: false,  // only reboot on schedule when reboot_required is true
+  check_hours: 6,                // how often to refresh the available-updates list
   alert_offline: true,
   alert_disk_pct: 90,
 };
 
-const parse = (s) => JSON.parse(s || '{}');
+const parse = (s, fallback = {}) => {
+  try { return JSON.parse(s || JSON.stringify(fallback)); } catch { return fallback; }
+};
 
 export function hostRow(row) {
   if (!row) return null;
+  const tags = parse(row.tags, []);
   return {
     id: row.id, name: row.name, last_seen: row.last_seen, created_at: row.created_at,
+    tags: Array.isArray(tags) ? tags : [],
     info: parse(row.info), metrics: parse(row.metrics), inventory: parse(row.inventory),
     policy: { ...DEFAULT_POLICY, ...parse(row.policy) }, state: parse(row.state),
   };
@@ -65,7 +84,7 @@ export const findHostByName = (name) =>
 
 /** Replace one JSON column of a host (column name is from a fixed set, never user input). */
 export function setHostJson(id, column, value) {
-  if (!['info', 'metrics', 'inventory', 'policy', 'state'].includes(column)) throw new Error('bad column');
+  if (!['info', 'metrics', 'inventory', 'policy', 'state', 'tags'].includes(column)) throw new Error('bad column');
   db.prepare(`UPDATE hosts SET ${column} = ? WHERE id = ?`).run(JSON.stringify(value), id);
 }
 

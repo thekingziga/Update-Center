@@ -1,14 +1,15 @@
-// Agent connections: authentication, message handling, liveness and alerts.
-import { timingSafeEqual } from 'node:crypto';
+// Agent connections: authentication, message handling, RPC relay, liveness and alerts.
+import { timingSafeEqual, randomUUID } from 'node:crypto';
 import { db, now, getHost, setHostJson } from './db.js';
 import { sha256 } from './auth.js';
 import { broadcast, toTerminal, endHostTerminals } from './ui.js';
 import { finishJob, appendJobOutput, failRunningJobs } from './actions.js';
 import { notify } from './notify.js';
 
-const agents = new Map();   // hostId -> ws
-const history = new Map();  // hostId -> [{t, cpu, mem, load}] last hour at 10s resolution
+const agents = new Map();      // hostId -> ws
+const history = new Map();     // hostId -> [{t, cpu, mem, load}] last hour at 10s resolution
 const offlineTimers = new Map();
+const pendingRpcs = new Map(); // rpcId -> { hostId, resolve, reject, timer }
 const OFFLINE_GRACE_MS = 2 * 60 * 1000;
 const REBOOT_GRACE_MS = 10 * 60 * 1000;
 
@@ -22,11 +23,38 @@ export function sendToAgent(id, msg) {
   return true;
 }
 
+export function rpcAgent(hostId, action, params = {}, timeoutMs = 25_000) {
+  return new Promise((resolve, reject) => {
+    if (!isOnline(hostId)) return reject(new Error('host is offline'));
+    const id = randomUUID();
+    const timer = setTimeout(() => {
+      pendingRpcs.delete(id);
+      reject(new Error(`agent RPC "${action}" timed out`));
+    }, timeoutMs);
+    pendingRpcs.set(id, { hostId, resolve, reject, timer });
+    if (!sendToAgent(hostId, { type: 'rpc', id, action, params })) {
+      clearTimeout(timer);
+      pendingRpcs.delete(id);
+      reject(new Error('host is offline'));
+    }
+  });
+}
+
+function rejectHostRpcs(hostId, reason) {
+  for (const [id, r] of pendingRpcs) {
+    if (r.hostId !== hostId) continue;
+    clearTimeout(r.timer);
+    pendingRpcs.delete(id);
+    r.reject(new Error(reason));
+  }
+}
+
 export function disconnectAgent(id) {
   clearTimeout(offlineTimers.get(id));
   offlineTimers.delete(id);
   history.delete(id);
   endHostTerminals(id);
+  rejectHostRpcs(id, 'host removed');
   const ws = agents.get(id);
   if (ws) {
     agents.delete(id);
@@ -77,8 +105,18 @@ function onMessage(id, m) {
     case 'inventory': return onInventory(id, m.inventory || {});
     case 'job_output': return appendJobOutput(id, m.job_id, String(m.data ?? ''));
     case 'job_done': return finishJob(id, m);
+    case 'rpc_res': return onRpcRes(id, m);
     case 'term_output': case 'term_exit': return toTerminal(id, m);
   }
+}
+
+function onRpcRes(hostId, m) {
+  const entry = pendingRpcs.get(m.id);
+  if (!entry || entry.hostId !== hostId) return;
+  clearTimeout(entry.timer);
+  pendingRpcs.delete(m.id);
+  if (m.ok) entry.resolve(m.data);
+  else entry.reject(new Error(m.error || 'agent RPC error'));
 }
 
 function onHello(id, m) {
@@ -88,9 +126,14 @@ function onHello(id, m) {
   const state = { ...host.state };
   clearTimeout(offlineTimers.get(id));
   offlineTimers.delete(id);
-  if (state.rebooting) notify(`🟢 **${host.name}** is back online after reboot (kernel ${m.info?.kernel || '?'}).`, { hostId: id });
-  else if (state.offline_alerted) notify(`🟢 **${host.name}** is back online.`, { hostId: id });
+  if (state.rebooting) {
+    notify(`🟢 **${host.name}** is back online after reboot (kernel ${m.info?.kernel || '?'}).`, { hostId: id });
+    delete state.pending_window_reboot;
+  } else if (state.offline_alerted) {
+    notify(`🟢 **${host.name}** is back online.`, { hostId: id });
+  }
   delete state.rebooting;
+  delete state.powering_off;
   delete state.offline_alerted;
   setHostJson(id, 'state', state);
   failRunningJobs(id, 'agent restarted');
@@ -149,10 +192,17 @@ function onInventory(id, inv) {
 
 function onDisconnect(id) {
   endHostTerminals(id);
+  rejectHostRpcs(id, 'agent disconnected');
   failRunningJobs(id, 'agent disconnected');
   const host = getHost(id);
   if (!host) return;
   broadcast({ type: 'host_update', host: publicHost(host) });
+  if (host.state.powering_off) {
+    const state = { ...host.state };
+    delete state.powering_off;
+    setHostJson(id, 'state', state);
+    return;
+  }
   const rebooting = host.state.rebooting;
   if (!rebooting && !host.policy.alert_offline) return;
   clearTimeout(offlineTimers.get(id));
@@ -175,4 +225,3 @@ setInterval(() => {
     ws.ping();
   }
 }, 30_000).unref();
-

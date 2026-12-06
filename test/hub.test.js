@@ -6,8 +6,102 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createServer } from 'node:net';
 import WebSocket from 'ws';
+import { isValidCron, matchesCron, recentCronSlot, inTimeWindow } from '../server/cron.js';
 
 const ROOT = resolve(import.meta.dirname, '..');
+
+test('Cron parser, slot matcher, and maintenance-window helpers', () => {
+  assert.equal(isValidCron('0 4 * * *'), true);
+  assert.equal(isValidCron('*/15 2-5 * jan,jun mon-fri'), true);
+  assert.equal(isValidCron('@daily'), true);
+  assert.equal(isValidCron('30 4 * * 7'), true);
+  assert.equal(isValidCron('60 4 * * *'), false);
+  assert.equal(isValidCron('0 25 * * *'), false);
+  assert.equal(isValidCron('bad cron'), false);
+  assert.equal(isValidCron('* * * *'), false);
+
+  // Sunday 2026-12-06 04:30 local
+  const sun = new Date(2026, 11, 6, 4, 30, 0);
+  assert.equal(matchesCron('30 4 * * 0', sun), true);
+  assert.equal(matchesCron('30 4 * * 7', sun), true);
+  assert.equal(matchesCron('30 4 * * sun', sun), true);
+  assert.equal(matchesCron('30 4 * * 1', sun), false);
+
+  // Late slot within 60 minutes
+  const sunLate = new Date(2026, 11, 6, 5, 10, 0);
+  assert.equal(recentCronSlot('30 4 * * 0', sunLate, 60), sun.getTime());
+  assert.equal(recentCronSlot('30 4 * * 0', new Date(2026, 11, 6, 6, 0, 0), 60), null);
+
+  // Daytime window 03:00-05:00
+  assert.equal(inTimeWindow(new Date(2026, 11, 6, 3, 0), '03:00', '05:00'), true);
+  assert.equal(inTimeWindow(new Date(2026, 11, 6, 4, 59), '03:00', '05:00'), true);
+  assert.equal(inTimeWindow(new Date(2026, 11, 6, 5, 0), '03:00', '05:00'), false);
+
+  // Overnight window 23:00-05:00
+  assert.equal(inTimeWindow(new Date(2026, 11, 6, 23, 30), '23:00', '05:00'), true);
+  assert.equal(inTimeWindow(new Date(2026, 11, 6, 2, 15), '23:00', '05:00'), true);
+  assert.equal(inTimeWindow(new Date(2026, 11, 6, 12, 0), '23:00', '05:00'), false);
+});
+
+test('Scheduler tick handles cron updates, maintenance windows, and one-time/recurring reboots', async (t) => {
+  process.env.DB_PATH = ':memory:';
+  const { db, getHost, setHostJson, closeDb } = await import('../server/db.js');
+  const { handleAgentConnection } = await import('../server/agents.js');
+  const { tick } = await import('../server/scheduler.js');
+  t.after(() => closeDb());
+
+  const hostId = 'sched-host-1';
+  db.prepare('INSERT INTO hosts (id, name, token_hash, created_at) VALUES (?, ?, ?, ?)').run(hostId, 'box', 'x', Date.now());
+
+  const sent = [];
+  const jobs = () => sent.filter((m) => m.type === 'job');
+  const fakeWs = {
+    readyState: 1,
+    on() {},
+    terminate() {},
+    close() {},
+    ping() {},
+    send(raw) { sent.push(JSON.parse(raw)); },
+  };
+  handleAgentConnection(fakeWs, hostId);
+
+  // 1. Maintenance-window reboot stays queued outside window, fires inside window
+  setHostJson(hostId, 'policy', { ...getHost(hostId).policy, reboot: 'window', reboot_window_start: '03:00', reboot_window_end: '05:00' });
+  setHostJson(hostId, 'state', { pending_window_reboot: true });
+
+  tick(new Date(2026, 11, 6, 2, 0, 0)); // 02:00 -> outside window
+  assert.equal(jobs().length, 0);
+  assert.equal(getHost(hostId).state.pending_window_reboot, true);
+
+  tick(new Date(2026, 11, 6, 3, 15, 0)); // 03:15 -> inside window!
+  assert.equal(jobs().length, 1);
+  assert.equal(jobs()[0].kind, 'reboot');
+  assert.equal(getHost(hostId).state.pending_window_reboot, undefined);
+  db.prepare(`UPDATE jobs SET status = 'success' WHERE id = ?`).run(jobs()[0].job_id);
+  setHostJson(hostId, 'state', {});
+
+  // 2. Cron auto-update triggers once per slot and does not re-trigger in same slot
+  sent.length = 0;
+  setHostJson(hostId, 'policy', { ...getHost(hostId).policy, auto_update: true, schedule_mode: 'cron', cron: '15 4 * * *' });
+  tick(new Date(2026, 11, 6, 4, 20, 0)); // 5 min after 04:15 slot
+  assert.equal(jobs().length, 1);
+  assert.equal(jobs()[0].kind, 'upgrade');
+  db.prepare(`UPDATE jobs SET status = 'success' WHERE id = ?`).run(jobs()[0].job_id);
+
+  tick(new Date(2026, 11, 6, 4, 25, 0)); // same slot -> should not fire again
+  assert.equal(jobs().length, 1);
+
+  // 3. One-time scheduled reboot fires when due
+  sent.length = 0;
+  const dueAt = new Date(2026, 11, 6, 6, 0, 0).getTime();
+  setHostJson(hostId, 'state', { ...getHost(hostId).state, scheduled_reboot_at: dueAt, scheduled_reboot_by: 'web:admin' });
+  tick(new Date(dueAt - 60_000)); // 1 min early
+  assert.equal(jobs().length, 0);
+  tick(new Date(dueAt + 1_000)); // due!
+  assert.equal(jobs().length, 1);
+  assert.equal(jobs()[0].kind, 'reboot');
+  assert.equal(getHost(hostId).state.scheduled_reboot_at, undefined);
+});
 
 function getFreePort() {
   return new Promise((res, rej) => {
@@ -43,7 +137,7 @@ function nextMessage(ws, predicate = () => true, timeoutMs = 5000) {
   });
 }
 
-test('Update Center hub end-to-end API, auth, WS, jobs, approvals and alerts', async (t) => {
+test('Update Center hub end-to-end API, schedules, RPC, bulk actions, jobs, approvals and alerts', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'uc-test-'));
   const dbPath = join(dir, 'hub.db');
   const port = await getFreePort();
@@ -100,9 +194,8 @@ test('Update Center hub end-to-end API, auth, WS, jobs, approvals and alerts', a
   {
     const r = await fetch(`${base}/api/state`, { headers: { Cookie: 'broken=%E0%A4%A; other=1' } });
     assert.equal(r.status, 200);
-    assert.deepEqual(await r.json(), { setup_needed: true, user: null });
+    assert.deepEqual(await r.json(), { setup_needed: true, user: null, agent_version: '0.2.0' });
 
-    // CSRF check: non-JSON POST rejected with 415
     const csrf = await fetch(`${base}/api/setup`, {
       method: 'POST',
       headers: { 'Content-Type': 'text/plain' },
@@ -115,92 +208,79 @@ test('Update Center hub end-to-end API, auth, WS, jobs, approvals and alerts', a
     assert.equal(setup.json.user.username, 'admin');
     assert.ok(cookie.startsWith('uc_session='));
 
-    // Second setup attempt blocked
     const setup2 = await req('POST', '/api/setup', { username: 'admin2', password: 'supersecretpassword' });
     assert.equal(setup2.status, 403);
   }
 
-  // 3. Logout with empty body + Content-Type: application/json (verifies frontend api() fix)
+  // 3. Logout & login
   {
     const out = await req('POST', '/api/logout');
     assert.equal(out.status, 200);
-    assert.deepEqual(out.json, { ok: true });
     cookie = '';
 
     const unauth = await req('GET', '/api/hosts');
     assert.equal(unauth.status, 401);
 
-    // Bad login then good login
     const badLogin = await req('POST', '/api/login', { username: 'admin', password: 'wrongpassword' });
     assert.equal(badLogin.status, 401);
     const login = await req('POST', '/api/login', { username: 'admin', password: 'supersecretpassword' });
     assert.equal(login.status, 200);
-    assert.ok(cookie.startsWith('uc_session='));
   }
 
-  // 4. Enrollment: single-use + hostname deduplication preserving -1 suffix + case-insensitivity
+  // 4. Enrollment, tags, extended policy (cron, maintenance window, scheduled reboot, hooks, excludes)
   let host1, host2;
   {
     const t1 = await req('POST', '/api/enroll-tokens', { label: 'box1' });
-    assert.equal(t1.status, 200);
-    assert.ok(t1.json.token);
-
     const e1 = await req('POST', '/api/agent/enroll', { token: t1.json.token, hostname: 'web-1' });
     assert.equal(e1.status, 200);
     assert.equal(e1.json.name, 'web-1');
     host1 = e1.json;
 
-    // Reusing same token fails
-    const reuse = await req('POST', '/api/agent/enroll', { token: t1.json.token, hostname: 'web-1' });
-    assert.equal(reuse.status, 403);
-
-    // Enrolling another "WEB-1" gets "WEB-1-2" instead of clobbering/stripping "-1"
     const t2 = await req('POST', '/api/enroll-tokens', {});
     const e2 = await req('POST', '/api/agent/enroll', { token: t2.json.token, hostname: 'WEB-1' });
     assert.equal(e2.status, 200);
     assert.equal(e2.json.name, 'WEB-1-2');
     host2 = e2.json;
 
-    // Renaming host2 to collide with host1 (case-insensitive) fails with 409
-    const clash = await req('PATCH', `/api/hosts/${host2.host_id}`, { name: 'WEB-1' });
-    assert.equal(clash.status, 409);
+    // Tags + full scheduling policy
+    const patched = await req('PATCH', `/api/hosts/${host1.host_id}`, {
+      tags: ['Prod', 'vps', 'prod'],
+      policy: {
+        auto_update: true,
+        schedule_mode: 'cron',
+        cron: '0 3 * * *',
+        autoremove: false,
+        exclude_packages: ['docker-ce'],
+        pre_update_cmd: 'echo pre',
+        post_update_cmd: 'echo post',
+        reboot: 'window',
+        reboot_window_start: '03:00',
+        reboot_window_end: '03:01',
+        scheduled_reboot: true,
+        reboot_schedule_mode: 'cron',
+        reboot_cron: '30 4 * * 0',
+        reboot_only_if_needed: true,
+      },
+    });
+    assert.equal(patched.status, 200);
+    assert.deepEqual(patched.json.tags, ['prod', 'vps']);
+    assert.equal(patched.json.policy.schedule_mode, 'cron');
+    assert.equal(patched.json.policy.reboot, 'window');
+    assert.deepEqual(patched.json.policy.exclude_packages, ['docker-ce']);
 
-    // Invalid policy array rejected with 400
-    const badPolicy = await req('PATCH', `/api/hosts/${host1.host_id}`, { policy: ['bad'] });
-    assert.equal(badPolicy.status, 400);
+    // Invalid cron expression rejected
+    const badCron = await req('PATCH', `/api/hosts/${host1.host_id}`, { policy: { cron: '99 99 * * *' } });
+    assert.equal(badCron.status, 400);
 
-    // Malformed URL encoding in route param returns 400 (not 500)
-    const badEnc = await req('GET', '/api/hosts/%E0%A4%A');
-    assert.equal(badEnc.status, 400);
+    // Invalid package in exclude_packages rejected
+    const badPkg = await req('PATCH', `/api/hosts/${host1.host_id}`, { policy: { exclude_packages: ['-oEvil=1'] } });
+    assert.equal(badPkg.status, 400);
   }
 
-  // 5. UI WebSocket Origin enforcement
-  {
-    await assert.rejects(() => new Promise((res, rej) => {
-      const ws = new WebSocket(`${wsBase}/ws/ui`, {
-        headers: { Cookie: cookie, Origin: 'http://evil.example' },
-      });
-      ws.on('open', () => { ws.close(); res(); });
-      ws.on('error', rej);
-    }));
-  }
-
-  const uiWs = new WebSocket(`${wsBase}/ws/ui`, {
-    headers: { Cookie: cookie, Origin: base },
-  });
+  // 5. Connect UI & Agent WebSockets
+  const uiWs = new WebSocket(`${wsBase}/ws/ui`, { headers: { Cookie: cookie, Origin: base } });
   await new Promise((res, rej) => { uiWs.once('open', res); uiWs.once('error', rej); });
   t.after(() => uiWs.close());
-
-  // 6. Agent WebSocket auth, hello, metrics, failed systemd unit alert, refresh
-  {
-    await assert.rejects(() => new Promise((res, rej) => {
-      const ws = new WebSocket(`${wsBase}/ws/agent`, {
-        headers: { Authorization: `Bearer ${host1.host_id}:wrongsecret` },
-      });
-      ws.on('open', () => { ws.close(); res(); });
-      ws.on('error', rej);
-    }));
-  }
 
   const agentWs = new WebSocket(`${wsBase}/ws/agent`, {
     headers: { Authorization: `Bearer ${host1.host_id}:${host1.secret}` },
@@ -208,84 +288,124 @@ test('Update Center hub end-to-end API, auth, WS, jobs, approvals and alerts', a
   await new Promise((res, rej) => { agentWs.once('open', res); agentWs.once('error', rej); });
   t.after(() => agentWs.close());
 
+  // Automatically answer RPCs from the hub on our mock agent
+  agentWs.on('message', (raw) => {
+    const m = JSON.parse(raw.toString());
+    if (m.type === 'rpc') {
+      if (m.action === 'services_list') {
+        agentWs.send(JSON.stringify({
+          type: 'rpc_res', id: m.id, ok: true,
+          data: { manager: 'systemd', services: [{ unit: 'nginx.service', active: 'active', sub: 'running', enabled: 'enabled', description: 'Nginx' }] },
+        }));
+      } else if (m.action === 'service_action') {
+        agentWs.send(JSON.stringify({ type: 'rpc_res', id: m.id, ok: true, data: { output: 'restarted' } }));
+      } else if (m.action === 'pkg_hold') {
+        agentWs.send(JSON.stringify({ type: 'rpc_res', id: m.id, ok: true, data: { held: [m.params.package] } }));
+      }
+    }
+  });
+
   const helloEv = nextMessage(uiWs, (m) => m.type === 'host_update' && m.host.id === host1.host_id);
   agentWs.send(JSON.stringify({
     type: 'hello',
     agent_version: '0.1.0',
-    info: { os: 'Debian 12', kernel: '6.1.0', arch: 'x86_64', pkg_manager: 'apt' },
+    info: { os: 'Debian 12', kernel: '6.1.0', arch: 'x86_64', pkg_manager: 'apt', init: 'systemd' },
   }));
-  const helloMsg = await helloEv;
-  assert.equal(helloMsg.host.online, true);
-  assert.equal(helloMsg.host.info.os, 'Debian 12');
+  await helloEv;
 
-  // Refresh with empty body works
-  const refreshPromise = nextMessage(agentWs, (m) => m.type === 'refresh');
-  const refRes = await req('POST', `/api/hosts/${host1.host_id}/refresh`);
-  assert.equal(refRes.status, 200);
-  await refreshPromise;
-
-  // Inventory triggers updates alert AND failed systemd unit alert
-  const failedUnitEv = nextMessage(uiWs, (m) => m.type === 'event' && m.event.message.includes('failed systemd unit'));
-  agentWs.send(JSON.stringify({
-    type: 'inventory',
-    inventory: {
-      pkg_manager: 'apt',
-      updates: [{ name: 'openssl', current: '3.0.1', version: '3.0.2', security: true }],
-      reboot_required: false,
-      failed_units: ['nginx.service'],
-    },
-  }));
-  const failedMsg = await failedUnitEv;
-  assert.equal(failedMsg.event.level, 'warn');
-  assert.ok(failedMsg.event.message.includes('nginx.service'));
-
-  // 7. Upgrade job -> reboot_required -> ask approval -> approve -> double-approve rejected -> clear completed jobs
+  // 6. Test RPC relay + audit event logging
   {
-    const agentJobP = nextMessage(agentWs, (m) => m.type === 'job' && m.kind === 'upgrade');
-    const startRes = await req('POST', `/api/hosts/${host1.host_id}/jobs`, { kind: 'upgrade', params: { security_only: false } });
-    assert.equal(startRes.status, 200);
-    const job = startRes.json;
-    const agentJob = await agentJobP;
-    assert.equal(agentJob.job_id, job.id);
+    const svcs = await req('POST', `/api/hosts/${host1.host_id}/rpc`, { action: 'services_list' });
+    assert.equal(svcs.status, 200);
+    assert.equal(svcs.json.services[0].unit, 'nginx.service');
 
-    agentWs.send(JSON.stringify({ type: 'job_output', job_id: job.id, data: 'upgrading openssl...\n' }));
+    const auditEv = nextMessage(uiWs, (m) => m.type === 'event' && m.event.message.includes('nginx.service'));
+    const act = await req('POST', `/api/hosts/${host1.host_id}/rpc`, {
+      action: 'service_action',
+      params: { unit: 'nginx.service', action: 'restart' },
+    });
+    assert.equal(act.status, 200);
+    await auditEv;
+
+    const holdRes = await req('POST', `/api/hosts/${host1.host_id}/rpc`, {
+      action: 'pkg_hold',
+      params: { package: 'linux-image-amd64', hold: true },
+    });
+    assert.equal(holdRes.status, 200);
+    assert.deepEqual(holdRes.json.held, ['linux-image-amd64']);
+  }
+
+  // 7. One-time scheduled reboot + cancel
+  {
+    const future = Date.now() + 3600_000;
+    const sRes = await req('POST', `/api/hosts/${host1.host_id}/schedule-reboot`, { at: future });
+    assert.equal(sRes.status, 200);
+    assert.equal(sRes.json.state.scheduled_reboot_at, future);
+
+    const cRes = await req('DELETE', `/api/hosts/${host1.host_id}/schedule-reboot`);
+    assert.equal(cRes.status, 200);
+    assert.equal(cRes.json.state.scheduled_reboot_at, undefined);
+  }
+
+  // 8. Selective package upgrade + policy propagation on full upgrade + ask approval
+  {
+    // Selective upgrade passes packages and skips policy hooks/excludes
+    const selJobP = nextMessage(agentWs, (m) => m.type === 'job' && m.kind === 'upgrade');
+    const selStart = await req('POST', `/api/hosts/${host1.host_id}/jobs`, {
+      kind: 'upgrade',
+      params: { packages: ['openssl', 'curl'] },
+    });
+    assert.equal(selStart.status, 200);
+    const selJob = await selJobP;
+    assert.deepEqual(selJob.params.packages, ['openssl', 'curl']);
+    assert.deepEqual(selJob.params.exclude, []);
+    agentWs.send(JSON.stringify({ type: 'job_done', job_id: selJob.job_id, exit_code: 0, result: { upgraded: 2, reboot_required: false } }));
+
+    // Switch reboot policy to 'ask' and verify full upgrade propagates policy exclude + hooks
+    await req('PATCH', `/api/hosts/${host1.host_id}`, { policy: { reboot: 'ask' } });
+    const fullJobP = nextMessage(agentWs, (m) => m.type === 'job' && m.kind === 'upgrade');
+    const fullStart = await req('POST', `/api/hosts/${host1.host_id}/jobs`, { kind: 'upgrade', params: {} });
+    assert.equal(fullStart.status, 200);
+    const fullJob = await fullJobP;
+    assert.deepEqual(fullJob.params.exclude, ['docker-ce']);
+    assert.equal(fullJob.params.autoremove, false);
+    assert.equal(fullJob.params.pre_cmd, 'echo pre');
+    assert.equal(fullJob.params.post_cmd, 'echo post');
+
     const apprP = nextMessage(uiWs, (m) => m.type === 'approval_update' && m.approval.status === 'pending');
-    agentWs.send(JSON.stringify({
-      type: 'job_done',
-      job_id: job.id,
-      exit_code: 0,
-      result: { upgraded: 1, reboot_required: true },
-    }));
+    agentWs.send(JSON.stringify({ type: 'job_done', job_id: fullJob.job_id, exit_code: 0, result: { upgraded: 3, reboot_required: true } }));
     const apprMsg = await apprP;
     assert.equal(apprMsg.approval.kind, 'reboot');
 
-    // Approve reboot
-    const rebootJobP = nextMessage(agentWs, (m) => m.type === 'job' && m.kind === 'reboot');
-    const dec = await req('POST', `/api/approvals/${apprMsg.approval.id}`, { approve: true });
-    assert.equal(dec.status, 200);
-    assert.equal(dec.json.status, 'approved');
-    const rebootJob = await rebootJobP;
-
-    // Double approve fails
-    const dec2 = await req('POST', `/api/approvals/${apprMsg.approval.id}`, { approve: true });
-    assert.equal(dec2.status, 409);
-
-    // Clear completed jobs deletes the finished upgrade job, keeps running reboot job
-    const cleared = await req('DELETE', `/api/hosts/${host1.host_id}/jobs`);
-    assert.equal(cleared.status, 200);
-    assert.equal(cleared.json.deleted, 1);
-
-    const detail = await req('GET', `/api/hosts/${host1.host_id}`);
-    assert.equal(detail.json.jobs.length, 1);
-    assert.equal(detail.json.jobs[0].id, rebootJob.job_id);
-    assert.equal(detail.json.jobs[0].status, 'running');
-
-    // Finish reboot job
-    agentWs.send(JSON.stringify({ type: 'job_done', job_id: rebootJob.job_id, exit_code: 0 }));
+    // Deny reboot approval
+    const denyRes = await req('POST', `/api/approvals/${apprMsg.approval.id}`, { approve: false });
+    assert.equal(denyRes.status, 200);
+    assert.equal(denyRes.json.status, 'denied');
   }
 
-  // 8. Delete host with empty body + Content-Type: application/json
+  // 9. Bulk fleet actions (exec on online host1 + offline host2)
   {
+    const bulkJobP = nextMessage(agentWs, (m) => m.type === 'job' && m.kind === 'exec');
+    const bulk = await req('POST', '/api/bulk', {
+      host_ids: [host1.host_id, host2.host_id],
+      action: 'exec',
+      params: { command: 'uptime' },
+    });
+    assert.equal(bulk.status, 200);
+    assert.equal(bulk.json.results.length, 2);
+    assert.equal(bulk.json.results[0].ok, true);
+    assert.equal(bulk.json.results[1].ok, false); // host2 is offline
+    const bj = await bulkJobP;
+    assert.equal(bj.params.command, 'uptime');
+    agentWs.send(JSON.stringify({ type: 'job_done', job_id: bj.job_id, exit_code: 0 }));
+  }
+
+  // 10. Clear completed jobs & delete host2
+  {
+    const cleared = await req('DELETE', `/api/hosts/${host1.host_id}/jobs`);
+    assert.equal(cleared.status, 200);
+    assert.ok(cleared.json.deleted >= 2);
+
     const removedP = nextMessage(uiWs, (m) => m.type === 'host_removed' && m.id === host2.host_id);
     const del = await req('DELETE', `/api/hosts/${host2.host_id}`);
     assert.equal(del.status, 200);

@@ -2,8 +2,10 @@
 """Update Center agent.
 
 Connects outbound to the hub over WebSocket, reports system info/metrics/updates,
-runs upgrade/reboot/command jobs and provides a web terminal (pty).
-Python 3.7+, standard library only. Runs as root (systemd service).
+runs upgrade/autoremove/reboot/shutdown/command/self-update jobs, handles live RPCs
+(systemd/OpenRC services, Docker containers, processes, package holds), and provides
+a root web terminal (pty).
+Python 3.7+, standard library only. Runs as root.
 
 Usage:
   uc-agent.py enroll --hub https://hub.example.com --token TOKEN
@@ -13,7 +15,7 @@ import base64, codecs, fcntl, hashlib, json, os, platform, pty, pwd, queue, re, 
 import signal, socket, ssl, struct, subprocess, sys, termios, threading, time
 import urllib.error, urllib.parse, urllib.request
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 CONFIG = os.environ.get("UC_CONFIG", "/etc/update-center/agent.json")
 METRICS_EVERY = 10
 EXEC_TIMEOUT = 3600
@@ -22,9 +24,39 @@ UPGRADE_TIMEOUT = int(os.environ.get("UC_UPGRADE_TIMEOUT", "3600"))
 # upgrade that restarts Docker itself cannot kill apt/dpkg halfway through.
 DETACH_JOBS = os.environ.get("UC_DETACH_JOBS") == "1"
 
+SAFE_PKG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.+_:~-]{0,127}$")
+SAFE_UNIT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.@:-]{0,127}$")
+SAFE_CONTAINER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+
 
 def log(*a):
     print(time.strftime("%Y-%m-%d %H:%M:%S"), *a, flush=True)
+
+
+def valid_pkgs(pkgs):
+    out = []
+    for p in pkgs or []:
+        s = str(p).strip()
+        if not s:
+            continue
+        if not SAFE_PKG_RE.match(s):
+            raise ValueError("invalid package name: %r" % s)
+        out.append(s)
+    return out
+
+
+def check_unit(unit):
+    u = str(unit or "").strip()
+    if not SAFE_UNIT_RE.match(u):
+        raise ValueError("invalid service unit name")
+    return u if "." in u else (u + ".service")
+
+
+def check_container(name):
+    c = str(name or "").strip()
+    if not SAFE_CONTAINER_RE.match(c):
+        raise ValueError("invalid container name or ID")
+    return c
 
 
 # --------------------------------------------------------------------------- WebSocket client
@@ -154,14 +186,22 @@ LINK = Link()
 
 
 # --------------------------------------------------------------------------- helpers
-def sh(cmd, timeout=120):
-    """Run a command, return (exit_code, stdout). Never raises for missing binaries."""
+def sh(cmd, timeout=120, merge_stderr=False):
+    """Run a command, return (exit_code, output). Never raises for missing binaries."""
     try:
-        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
-                           timeout=timeout, env=dict(os.environ, LC_ALL="C", DEBIAN_FRONTEND="noninteractive"))
+        p = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT if merge_stderr else subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            timeout=timeout,
+            env=dict(os.environ, LC_ALL="C", DEBIAN_FRONTEND="noninteractive"),
+        )
         return p.returncode, p.stdout.decode(errors="replace")
-    except (OSError, subprocess.TimeoutExpired):
-        return 127, ""
+    except subprocess.TimeoutExpired:
+        return 124, "command timed out"
+    except OSError as e:
+        return 127, str(e) if merge_stderr else ""
 
 
 def read(path, default=""):
@@ -172,10 +212,10 @@ def read(path, default=""):
         return default
 
 
-def stream(cmd, job_id, timeout=None, detach=False):
+def stream(cmd, job_id, timeout=None, detach=False, label=None):
     """Run cmd, streaming merged stdout/stderr to the hub as job_output. Returns exit code.
     detach: in Docker mode, run it outside the agent's cgroup via systemd-run."""
-    LINK.send({"type": "job_output", "job_id": job_id, "data": "$ %s\n" % " ".join(cmd)})
+    LINK.send({"type": "job_output", "job_id": job_id, "data": "$ %s\n" % (label or " ".join(cmd))})
     env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
     if detach and DETACH_JOBS and shutil.which("systemd-run"):
         cmd = ["systemd-run", "--quiet", "--pipe", "--wait", "--collect",
@@ -224,8 +264,28 @@ def kernel_reboot_needed():
     return not (os.path.isdir("/lib/modules/" + rel) or os.path.isdir("/usr/lib/modules/" + rel))
 
 
+def has_systemd():
+    return os.path.isdir("/run/systemd/system") and bool(shutil.which("systemctl"))
+
+
 # --------------------------------------------------------------------------- package managers
-class Apt:
+class BasePM:
+    name = ""
+
+    def list_held(self):
+        return []
+
+    def hold(self, pkg):
+        raise RuntimeError("package hold is not supported on %s (use Excluded packages in Policy)" % self.name)
+
+    def unhold(self, pkg):
+        raise RuntimeError("package unhold is not supported on %s" % self.name)
+
+    def clean_cmds(self):
+        return []
+
+
+class Apt(BasePM):
     name = "apt"
     UPGRADE_OPTS = ["-y", "-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold"]
 
@@ -240,19 +300,44 @@ class Apt:
                         "security": "security" in m.group(4).lower()})
         return ups
 
-    def upgrade_cmds(self, security_only):
+    def upgrade_cmds(self, security_only=False, packages=None, autoremove=True, exclude=None):
+        pkgs = valid_pkgs(packages)
+        if pkgs:
+            return [["apt-get"] + self.UPGRADE_OPTS + ["install", "--only-upgrade", "--"] + pkgs]
         if security_only:
             if not shutil.which("unattended-upgrade"):
                 raise RuntimeError("security-only upgrades need the 'unattended-upgrades' package")
-            return [["unattended-upgrade", "-v"]]
-        return [["apt-get"] + self.UPGRADE_OPTS + ["--with-new-pkgs", "upgrade"],
-                ["apt-get", "-y", "autoremove"]]
+            cmds = [["unattended-upgrade", "-v"]]
+        else:
+            cmds = [["apt-get"] + self.UPGRADE_OPTS + ["--with-new-pkgs", "upgrade"]]
+        if autoremove and not security_only:
+            cmds.append(["apt-get", "-y", "autoremove"])
+        return cmds
+
+    def clean_cmds(self):
+        return [["apt-get", "-y", "autoremove"], ["apt-get", "-y", "clean"]]
+
+    def list_held(self):
+        if not shutil.which("apt-mark"):
+            return []
+        _, out = sh(["apt-mark", "showhold"])
+        return [l.strip() for l in out.splitlines() if l.strip()]
+
+    def hold(self, pkg):
+        code, out = sh(["apt-mark", "hold", "--", pkg], merge_stderr=True)
+        if code != 0:
+            raise RuntimeError(out.strip() or "apt-mark hold failed")
+
+    def unhold(self, pkg):
+        code, out = sh(["apt-mark", "unhold", "--", pkg], merge_stderr=True)
+        if code != 0:
+            raise RuntimeError(out.strip() or "apt-mark unhold failed")
 
     def reboot_required(self):
         return os.path.exists("/var/run/reboot-required") or os.path.exists("/run/reboot-required")
 
 
-class Dnf:
+class Dnf(BasePM):
     def __init__(self, binary):
         self.name = binary
 
@@ -273,8 +358,18 @@ class Dnf:
                 ups.append({"name": name, "version": f[1], "security": name in sec_names})
         return ups
 
-    def upgrade_cmds(self, security_only):
-        return [[self.name, "-y", "upgrade"] + (["--security"] if security_only else [])]
+    def upgrade_cmds(self, security_only=False, packages=None, autoremove=True, exclude=None):
+        pkgs = valid_pkgs(packages)
+        excl = ["--exclude=" + x for x in valid_pkgs(exclude)]
+        if pkgs:
+            return [[self.name, "-y", "upgrade"] + excl + ["--"] + pkgs]
+        cmds = [[self.name, "-y", "upgrade"] + (["--security"] if security_only else []) + excl]
+        if autoremove and not security_only:
+            cmds.append([self.name, "-y", "autoremove"])
+        return cmds
+
+    def clean_cmds(self):
+        return [[self.name, "-y", "autoremove"], [self.name, "clean", "all"]]
 
     def reboot_required(self):
         if shutil.which("needs-restarting"):
@@ -282,7 +377,7 @@ class Dnf:
         return kernel_reboot_needed()
 
 
-class Pacman:
+class Pacman(BasePM):
     name = "pacman"
 
     def refresh_cmd(self):
@@ -301,14 +396,22 @@ class Pacman:
                 ups.append({"name": f[0], "current": f[1], "version": f[3], "security": False})
         return ups
 
-    def upgrade_cmds(self, security_only):
-        return [["pacman", "-Syu", "--noconfirm"]]
+    def upgrade_cmds(self, security_only=False, packages=None, autoremove=True, exclude=None):
+        pkgs = valid_pkgs(packages)
+        excl = valid_pkgs(exclude)
+        ignore = ["--ignore", ",".join(excl)] if excl else []
+        if pkgs:
+            return [["pacman", "-S", "--noconfirm"] + ignore + ["--"] + pkgs]
+        return [["pacman", "-Syu", "--noconfirm"] + ignore]
+
+    def clean_cmds(self):
+        return [["pacman", "-Sc", "--noconfirm"]]
 
     def reboot_required(self):
         return kernel_reboot_needed()
 
 
-class Zypper:
+class Zypper(BasePM):
     name = "zypper"
 
     def refresh_cmd(self):
@@ -323,16 +426,41 @@ class Zypper:
                 ups.append({"name": f[2], "current": f[3], "version": f[4], "security": False})
         return ups
 
-    def upgrade_cmds(self, security_only):
+    def upgrade_cmds(self, security_only=False, packages=None, autoremove=True, exclude=None):
+        pkgs = valid_pkgs(packages)
+        if pkgs:
+            return [["zypper", "-n", "update", "--"] + pkgs]
         if security_only:
             return [["zypper", "-n", "patch", "--category", "security"]]
         return [["zypper", "-n", "update"]]
+
+    def clean_cmds(self):
+        return [["zypper", "-n", "clean"]]
+
+    def list_held(self):
+        _, out = sh(["zypper", "-n", "-q", "locks"])
+        held = []
+        for line in out.splitlines():
+            f = [c.strip() for c in line.split("|")]
+            if len(f) >= 2 and f[0].isdigit() and f[1]:
+                held.append(f[1])
+        return held
+
+    def hold(self, pkg):
+        code, out = sh(["zypper", "-n", "addlock", "--", pkg], merge_stderr=True)
+        if code != 0:
+            raise RuntimeError(out.strip() or "zypper addlock failed")
+
+    def unhold(self, pkg):
+        code, out = sh(["zypper", "-n", "removelock", "--", pkg], merge_stderr=True)
+        if code != 0:
+            raise RuntimeError(out.strip() or "zypper removelock failed")
 
     def reboot_required(self):
         return sh(["zypper", "needs-rebooting"])[0] == 102
 
 
-class Apk:
+class Apk(BasePM):
     name = "apk"
 
     def refresh_cmd(self):
@@ -347,8 +475,14 @@ class Apk:
                 ups.append({"name": f[0].rsplit("-", 2)[0], "current": f[0], "version": f[2], "security": False})
         return ups
 
-    def upgrade_cmds(self, security_only):
+    def upgrade_cmds(self, security_only=False, packages=None, autoremove=True, exclude=None):
+        pkgs = valid_pkgs(packages)
+        if pkgs:
+            return [["apk", "add", "-u", "--"] + pkgs]
         return [["apk", "upgrade"]]
+
+    def clean_cmds(self):
+        return [["apk", "cache", "clean"]] if os.path.isdir("/etc/apk/cache") else []
 
     def reboot_required(self):
         return kernel_reboot_needed()
@@ -402,6 +536,7 @@ def system_info():
         "virt": sh(["systemd-detect-virt"])[1].strip() or None,
         "ips": sh(["hostname", "-I"])[1].split()[:6],
         "python": platform.python_version(),
+        "init": "systemd" if has_systemd() else ("openrc" if shutil.which("rc-status") else "other"),
     }
 
 
@@ -514,14 +649,16 @@ def metrics_loop():
 
 
 def inventory():
-    inv = {"pkg_manager": PM.name if PM else None, "updates": [], "reboot_required": False}
+    inv = {"pkg_manager": PM.name if PM else None, "updates": [], "held": [], "reboot_required": False,
+           "docker_available": bool(shutil.which("docker"))}
     if PM:
         inv["updates"] = PM.list_updates()
+        inv["held"] = PM.list_held()
         inv["reboot_required"] = PM.reboot_required()
         if inv["reboot_required"]:
             pkgs = read("/var/run/reboot-required.pkgs") or read("/run/reboot-required.pkgs")
             inv["reboot_pkgs"] = pkgs.split()
-    if shutil.which("systemctl"):
+    if has_systemd():
         inv["failed_units"] = [l.split()[0] for l in sh(["systemctl", "--failed", "--no-legend", "--plain"])[1].splitlines() if l.strip()]
     if shutil.which("docker"):
         code, out = sh(["docker", "ps", "-a", "--format", "{{json .}}"], timeout=20)
@@ -534,8 +671,8 @@ def inventory():
                     cs.append(json.loads(l))
                 except ValueError:
                     continue
-            inv["containers"] = [{"name": c.get("Names"), "image": c.get("Image"), "state": c.get("State"),
-                                  "status": c.get("Status")} for c in cs]
+            inv["containers"] = [{"id": c.get("ID"), "name": c.get("Names"), "image": c.get("Image"),
+                                  "state": c.get("State"), "status": c.get("Status"), "ports": c.get("Ports")} for c in cs]
     return inv
 
 
@@ -553,6 +690,8 @@ def pkg_worker():
                 LINK.send({"type": "inventory", "inventory": inventory()})
             elif task["type"] == "upgrade":
                 job_upgrade(task["job_id"], task["params"])
+            elif task["type"] == "autoremove":
+                job_autoremove(task["job_id"])
         except Exception as e:
             log("pkg task failed:", e)
             if task.get("job_id"):
@@ -563,15 +702,53 @@ def pkg_worker():
 def job_upgrade(job_id, params):
     if not PM:
         raise RuntimeError("no supported package manager found")
-    cmds = PM.upgrade_cmds(bool(params.get("security_only")))
+    security_only = bool(params.get("security_only"))
+    packages = valid_pkgs(params.get("packages"))
+    autoremove = bool(params.get("autoremove", True))
+    exclude = valid_pkgs(params.get("exclude"))
+    pre_cmd = str(params.get("pre_cmd") or "").strip()
+    post_cmd = str(params.get("post_cmd") or "").strip()
+
+    if pre_cmd:
+        LINK.send({"type": "job_output", "job_id": job_id, "data": "== running pre-update hook ==\n"})
+        code = stream(["/bin/sh", "-c", pre_cmd], job_id, timeout=EXEC_TIMEOUT, label=pre_cmd)
+        if code != 0:
+            LINK.send({"type": "job_output", "job_id": job_id, "data": "\n[pre-update hook failed with exit %d — aborting upgrade]\n" % code})
+            LINK.send({"type": "job_done", "job_id": job_id, "exit_code": code, "result": {"upgraded": 0, "reboot_required": PM.reboot_required()}})
+            return
+
+    cmds = PM.upgrade_cmds(security_only=security_only, packages=packages, autoremove=autoremove, exclude=exclude)
     code = 0
     if PM.refresh_cmd():
         code = stream(PM.refresh_cmd(), job_id, timeout=900, detach=True)
-    before = {u["name"] for u in PM.list_updates()} if code == 0 else set()
-    for cmd in cmds:
-        if code != 0:
-            break
-        code = stream(cmd, job_id, timeout=UPGRADE_TIMEOUT, detach=True)
+
+    temp_held = []
+    try:
+        if code == 0 and exclude and PM.name in ("apt", "zypper") and not packages:
+            already = set(PM.list_held())
+            for pkg in exclude:
+                if pkg not in already:
+                    try:
+                        PM.hold(pkg)
+                        temp_held.append(pkg)
+                    except Exception as e:
+                        LINK.send({"type": "job_output", "job_id": job_id, "data": "note: could not hold %s (%s)\n" % (pkg, e)})
+        before = {u["name"] for u in PM.list_updates()} if code == 0 else set()
+        for cmd in cmds:
+            if code != 0:
+                break
+            code = stream(cmd, job_id, timeout=UPGRADE_TIMEOUT, detach=True)
+    finally:
+        for pkg in temp_held:
+            try:
+                PM.unhold(pkg)
+            except Exception:
+                pass
+
+    if code == 0 and post_cmd:
+        LINK.send({"type": "job_output", "job_id": job_id, "data": "\n== running post-update hook ==\n"})
+        code = stream(["/bin/sh", "-c", post_cmd], job_id, timeout=EXEC_TIMEOUT, label=post_cmd)
+
     inv = inventory()
     after = {u["name"] for u in inv.get("updates", [])}
     upgraded = len(before - after) if code == 0 else 0
@@ -583,18 +760,42 @@ def job_upgrade(job_id, params):
     LINK.send({"type": "inventory", "inventory": inv})
 
 
+def job_autoremove(job_id):
+    if not PM:
+        raise RuntimeError("no supported package manager found")
+    cmds = PM.clean_cmds()
+    code = 0
+    if not cmds:
+        LINK.send({"type": "job_output", "job_id": job_id, "data": "Nothing to clean on %s.\n" % PM.name})
+    for cmd in cmds:
+        if code != 0:
+            break
+        code = stream(cmd, job_id, timeout=UPGRADE_TIMEOUT, detach=True)
+    LINK.send({"type": "job_done", "job_id": job_id, "exit_code": code})
+    LINK.send({"type": "inventory", "inventory": inventory()})
+
+
 def job_exec(job_id, command):
-    code = stream(["/bin/sh", "-c", command], job_id, timeout=EXEC_TIMEOUT)
+    code = stream(["/bin/sh", "-c", command], job_id, timeout=EXEC_TIMEOUT, label=command)
     LINK.send({"type": "job_done", "job_id": job_id, "exit_code": code})
 
 
 def reboot_cmd():
-    if os.path.isdir("/run/systemd/system") and shutil.which("systemctl"):
+    if has_systemd():
         return ["systemctl", "reboot"]
     for cand in (["reboot"], ["/sbin/reboot"], ["shutdown", "-r", "now"], ["/sbin/shutdown", "-r", "now"]):
-        if shutil.which(cand[0]):
+        if shutil.which(cand[0]) or os.path.exists(cand[0]):
             return cand
     return ["reboot"]
+
+
+def poweroff_cmd():
+    if has_systemd():
+        return ["systemctl", "poweroff"]
+    for cand in (["poweroff"], ["/sbin/poweroff"], ["shutdown", "-h", "now"], ["/sbin/shutdown", "-h", "now"]):
+        if shutil.which(cand[0]) or os.path.exists(cand[0]):
+            return cand
+    return ["poweroff"]
 
 
 def job_reboot(job_id):
@@ -605,8 +806,286 @@ def job_reboot(job_id):
     LINK.send({"type": "job_done", "job_id": job_id, "exit_code": code})
 
 
+def job_shutdown(job_id):
+    cmd = poweroff_cmd()
+    LINK.send({"type": "job_output", "job_id": job_id, "data": "Powering off now (%s)…\n" % " ".join(cmd)})
+    time.sleep(1)
+    code = stream(cmd, job_id, timeout=60)
+    LINK.send({"type": "job_done", "job_id": job_id, "exit_code": code})
+
+
+def job_agent_update(job_id):
+    cfg = load_config()
+    url = cfg["hub"].rstrip("/") + "/agent/uc-agent.py"
+    target = os.path.abspath(__file__)
+    tmp = target + ".new"
+    LINK.send({"type": "job_output", "job_id": job_id, "data": "Downloading %s -> %s…\n" % (url, target)})
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "uc-agent/" + VERSION})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            data = r.read()
+        if b"def main():" not in data:
+            raise RuntimeError("downloaded file does not look like uc-agent.py")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o700)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        code, out = sh([sys.executable, "-m", "py_compile", tmp], timeout=30, merge_stderr=True)
+        if code != 0:
+            raise RuntimeError("syntax check failed: %s" % out)
+        os.replace(tmp, target)
+        shutil.rmtree(os.path.join(os.path.dirname(target), "__pycache__"), ignore_errors=True)
+        m = re.search(r'^VERSION\s*=\s*"([^"]+)"', data.decode(errors="replace"), re.M)
+        new_ver = m.group(1) if m else "new"
+        LINK.send({"type": "job_output", "job_id": job_id, "data": "Updated agent (%s -> %s). Restarting…\n" % (VERSION, new_ver)})
+        LINK.send({"type": "job_done", "job_id": job_id, "exit_code": 0, "result": {"version": new_ver}})
+        time.sleep(0.5)
+        ws = LINK.ws
+        if ws is not None:
+            ws.close()
+        os.execv(sys.executable, [sys.executable] + sys.argv)
+    except Exception as e:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        LINK.send({"type": "job_output", "job_id": job_id, "data": "Self-update failed: %s\n" % e})
+        LINK.send({"type": "job_done", "job_id": job_id, "exit_code": 1})
+
+
 def bg(fn, *args):
     threading.Thread(target=fn, args=args, daemon=True).start()
+
+
+# --------------------------------------------------------------------------- RPC (services / docker / procs / holds)
+def rpc_services_list(_params):
+    if has_systemd():
+        _, u_out = sh(["systemctl", "list-units", "--type=service", "--all", "--no-legend", "--no-pager", "--plain"])
+        _, f_out = sh(["systemctl", "list-unit-files", "--type=service", "--no-legend", "--no-pager", "--plain"])
+        enabled_map = {}
+        for line in f_out.splitlines():
+            p = line.split()
+            if len(p) >= 2:
+                enabled_map[p[0]] = p[1]
+        services = []
+        seen = set()
+        for line in u_out.splitlines():
+            p = line.split(None, 4)
+            if len(p) >= 4 and p[0].endswith(".service"):
+                seen.add(p[0])
+                services.append({
+                    "unit": p[0], "load": p[1], "active": p[2], "sub": p[3],
+                    "description": p[4].strip() if len(p) > 4 else "",
+                    "enabled": enabled_map.get(p[0], ""),
+                })
+        return {"manager": "systemd", "services": services}
+    if shutil.which("rc-status"):
+        _, out = sh(["rc-status", "-a", "-C"])
+        services = []
+        runlevel = ""
+        for line in out.splitlines():
+            if line.startswith("Runlevel:"):
+                runlevel = line.split(":", 1)[1].strip()
+            elif "[" in line and "]" in line:
+                name = line.split("[", 1)[0].strip()
+                state = line.split("[", 1)[1].split("]", 1)[0].strip()
+                if name:
+                    services.append({
+                        "unit": name, "load": "loaded",
+                        "active": "active" if "started" in state else ("failed" if "crashed" in state else "inactive"),
+                        "sub": state, "description": "runlevel: " + runlevel, "enabled": runlevel,
+                    })
+        return {"manager": "openrc", "services": services}
+    return {"manager": None, "services": []}
+
+
+def rpc_service_action(params):
+    action = str(params.get("action") or "")
+    if action not in ("start", "stop", "restart", "reload", "enable", "disable"):
+        raise ValueError("unsupported service action")
+    raw_unit = str(params.get("unit") or "").strip()
+    if not SAFE_UNIT_RE.match(raw_unit):
+        raise ValueError("invalid service unit")
+    if has_systemd():
+        unit = check_unit(raw_unit)
+        code, out = sh(["systemctl", action, "--", unit], timeout=60, merge_stderr=True)
+    elif shutil.which("rc-service"):
+        if action in ("enable", "disable"):
+            cmd = ["rc-update", "add" if action == "enable" else "del", raw_unit, "default"]
+        else:
+            cmd = ["rc-service", raw_unit, action]
+        code, out = sh(cmd, timeout=60, merge_stderr=True)
+    else:
+        raise RuntimeError("no supported service manager (systemd / openrc)")
+    if code != 0:
+        raise RuntimeError(out.strip() or ("exit code %d" % code))
+    LINK.send({"type": "inventory", "inventory": inventory()})
+    return {"output": out.strip()}
+
+
+def rpc_service_logs(params):
+    raw_unit = str(params.get("unit") or "").strip()
+    if not SAFE_UNIT_RE.match(raw_unit):
+        raise ValueError("invalid service unit")
+    lines = max(10, min(500, int(params.get("lines") or 120)))
+    if shutil.which("journalctl") and has_systemd():
+        unit = check_unit(raw_unit)
+        _, out = sh(["journalctl", "-u", unit, "-n", str(lines), "--no-pager", "-o", "short-iso"], timeout=30, merge_stderr=True)
+        return {"logs": out}
+    for lf in ("/var/log/syslog", "/var/log/messages"):
+        if os.path.exists(lf):
+            _, out = sh(["tail", "-n", str(lines * 4), lf], timeout=15)
+            base = raw_unit.replace(".service", "")
+            matched = [l for l in out.splitlines() if base in l][-lines:]
+            return {"logs": "\n".join(matched) or "(no matching log lines in %s)" % lf}
+    return {"logs": "(journalctl not available on this system)"}
+
+
+def rpc_docker_list(_params):
+    if not shutil.which("docker"):
+        return {"available": False, "containers": []}
+    code, out = sh(["docker", "ps", "-a", "--no-trunc", "--format", "{{json .}}"], timeout=25, merge_stderr=True)
+    if code != 0:
+        raise RuntimeError(out.strip() or "docker ps failed")
+    cs = []
+    for l in out.splitlines():
+        if not l.strip():
+            continue
+        try:
+            c = json.loads(l)
+            cs.append({
+                "id": (c.get("ID") or "")[:12],
+                "name": c.get("Names") or "",
+                "image": c.get("Image") or "",
+                "state": c.get("State") or "",
+                "status": c.get("Status") or "",
+                "ports": c.get("Ports") or "",
+                "created": c.get("RunningFor") or c.get("CreatedAt") or "",
+            })
+        except ValueError:
+            continue
+    return {"available": True, "containers": cs}
+
+
+def rpc_docker_action(params):
+    if not shutil.which("docker"):
+        raise RuntimeError("docker is not installed")
+    action = str(params.get("action") or "")
+    if action == "prune":
+        code, out = sh(["docker", "system", "prune", "-f"], timeout=120, merge_stderr=True)
+        if code != 0:
+            raise RuntimeError(out.strip() or "docker prune failed")
+        LINK.send({"type": "inventory", "inventory": inventory()})
+        return {"output": out.strip()}
+    if action not in ("start", "stop", "restart", "remove", "pull"):
+        raise ValueError("unsupported docker action")
+    c = check_container(params.get("container"))
+    if action == "remove":
+        cmd = ["docker", "rm", "-f", "--", c]
+    elif action == "pull":
+        ic, img = sh(["docker", "inspect", "--format", "{{.Config.Image}}", "--", c], timeout=20, merge_stderr=True)
+        if ic != 0 or not img.strip():
+            raise RuntimeError(img.strip() or "cannot inspect container image")
+        cmd = ["docker", "pull", "--", img.strip()]
+    else:
+        cmd = ["docker", action, "--", c]
+    code, out = sh(cmd, timeout=180, merge_stderr=True)
+    if code != 0:
+        raise RuntimeError(out.strip() or ("docker %s failed" % action))
+    LINK.send({"type": "inventory", "inventory": inventory()})
+    return {"output": out.strip()}
+
+
+def rpc_docker_logs(params):
+    if not shutil.which("docker"):
+        raise RuntimeError("docker is not installed")
+    c = check_container(params.get("container"))
+    lines = max(10, min(500, int(params.get("lines") or 120)))
+    _, out = sh(["docker", "logs", "--tail", str(lines), "--timestamps", "--", c], timeout=30, merge_stderr=True)
+    return {"logs": out}
+
+
+def rpc_procs_list(params):
+    sort_by = "-pmem" if params.get("sort") == "mem" else "-pcpu"
+    limit = max(10, min(200, int(params.get("limit") or 60)))
+    code, out = sh(["ps", "-eo", "pid,user,pcpu,pmem,rss,etime,args", "--sort=" + sort_by, "--no-headers"])
+    procs = []
+    if code == 0 and out.strip():
+        for line in out.splitlines()[:limit]:
+            f = line.split(None, 6)
+            if len(f) >= 7:
+                try:
+                    procs.append({
+                        "pid": int(f[0]), "user": f[1], "cpu": float(f[2]), "mem": float(f[3]),
+                        "rss": int(f[4]) * 1024, "time": f[5], "cmd": f[6],
+                    })
+                except ValueError:
+                    continue
+        return {"processes": procs}
+    # BusyBox / Alpine fallback
+    _, out = sh(["ps", "-o", "pid,user,vsz,comm,args"])
+    for line in out.splitlines()[1:limit + 1]:
+        f = line.split(None, 4)
+        if len(f) >= 4:
+            try:
+                vsz = int(f[2].rstrip("mkgMKG")) * 1024 if f[2].isdigit() else 0
+                procs.append({"pid": int(f[0]), "user": f[1], "cpu": 0.0, "mem": 0.0,
+                              "rss": vsz, "time": "-", "cmd": f[4] if len(f) > 4 else f[3]})
+            except ValueError:
+                continue
+    return {"processes": procs}
+
+
+def rpc_proc_kill(params):
+    pid = int(params.get("pid") or 0)
+    if pid <= 1 or pid == os.getpid():
+        raise ValueError("refusing to signal PID %d" % pid)
+    sig_name = str(params.get("signal") or "TERM").upper()
+    sig_map = {"TERM": signal.SIGTERM, "KILL": signal.SIGKILL, "HUP": signal.SIGHUP, "INT": signal.SIGINT}
+    if sig_name not in sig_map:
+        raise ValueError("unsupported signal")
+    os.kill(pid, sig_map[sig_name])
+    return {"ok": True}
+
+
+def rpc_pkg_hold(params):
+    if not PM:
+        raise RuntimeError("no supported package manager")
+    pkgs = valid_pkgs([params.get("package")])
+    if not pkgs:
+        raise ValueError("package required")
+    if params.get("hold", True):
+        PM.hold(pkgs[0])
+    else:
+        PM.unhold(pkgs[0])
+    inv = inventory()
+    LINK.send({"type": "inventory", "inventory": inv})
+    return {"held": inv.get("held", [])}
+
+
+RPC_HANDLERS = {
+    "services_list": rpc_services_list,
+    "service_action": rpc_service_action,
+    "service_logs": rpc_service_logs,
+    "docker_list": rpc_docker_list,
+    "docker_action": rpc_docker_action,
+    "docker_logs": rpc_docker_logs,
+    "procs_list": rpc_procs_list,
+    "proc_kill": rpc_proc_kill,
+    "pkg_hold": rpc_pkg_hold,
+}
+
+
+def run_rpc(req_id, action, params):
+    fn = RPC_HANDLERS.get(action)
+    if not fn:
+        LINK.send({"type": "rpc_res", "id": req_id, "ok": False, "error": "unsupported action: %s" % action})
+        return
+    try:
+        data = fn(params)
+        LINK.send({"type": "rpc_res", "id": req_id, "ok": True, "data": data})
+    except Exception as e:
+        LINK.send({"type": "rpc_res", "id": req_id, "ok": False, "error": str(e)})
 
 
 # --------------------------------------------------------------------------- terminals
@@ -684,12 +1163,20 @@ def handle(m):
         kind, job_id, params = m.get("kind"), m.get("job_id"), m.get("params") or {}
         if kind == "upgrade":
             PKG_QUEUE.put({"type": "upgrade", "job_id": job_id, "params": params})
+        elif kind == "autoremove":
+            PKG_QUEUE.put({"type": "autoremove", "job_id": job_id})
         elif kind == "reboot":
             bg(job_reboot, job_id)
+        elif kind == "shutdown":
+            bg(job_shutdown, job_id)
         elif kind == "exec":
             bg(job_exec, job_id, str(params.get("command", "")))
+        elif kind == "agent_update":
+            bg(job_agent_update, job_id)
         else:
             LINK.send({"type": "job_done", "job_id": job_id, "exit_code": 2})
+    elif t == "rpc":
+        bg(run_rpc, m.get("id"), m.get("action"), m.get("params") or {})
     elif t == "term_open":
         term_open(m["sid"], int(m.get("cols", 80)), int(m.get("rows", 24)))
     elif t == "term_input":

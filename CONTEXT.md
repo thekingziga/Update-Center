@@ -140,3 +140,39 @@ Discord `/run` (gated), agent self-update.
   wired into `package.json` (`npm test`). All syntax checks and tests pass.
   (Note: `.github/workflows/ci.yml` was left untouched on push because the PAT lacks `workflow` scope;
   add `npm test` and `python -m unittest discover -s test -v` to CI if desired.)
+
+### 2026-12-06 — Session 4 (v0.2.0)
+- User asked: sync local `Update_Center` workspace folder with the GitHub repo (removing old Next.js + Go
+  prototype), and build full agent management, Linux controls, flexible update/reboot schedules,
+  maintenance windows, and all needed options.
+- Workspace: replaced `D:\Users\zigav\Documents\PROJECT\Update_Center` with the GitHub git repo (`main`).
+- Built v0.2.0 features across hub, Python agent, installer, Discord bot, and web UI:
+  - **Scheduling & maintenance windows (`server/cron.js`, `server/scheduler.js`, `server/db.js`)**:
+    - Zero-dependency 5-field POSIX cron parser/matcher (`*`, ranges, steps, lists, month/day names, macros).
+    - Auto-updates support both visual day/time picker and custom cron expressions.
+    - Post-upgrade reboot modes: `ask`, `window` (queues reboot until `reboot_window_start`–`reboot_window_end`,
+      supporting overnight spans like `23:00–05:00`), `auto`, and `never`.
+    - Standalone recurring scheduled reboots (days+time or cron, with optional `reboot_only_if_needed`).
+    - One-time scheduled reboot (`POST / DELETE /api/hosts/:id/schedule-reboot`) with quick UI presets,
+      datetime picker, host banner, and Discord `/schedule-reboot`.
+  - **Advanced package controls**:
+    - Selective single/multi-package upgrades from the Updates tab (`packages` param).
+    - Package `hold` / `unhold` UI (`apt-mark`, `zypper locks`) + `autoremove` toggle & standalone cleanup job.
+    - `exclude_packages` (with temporary hold/unhold on apt/zypper, `--exclude` on dnf, `--ignore` on pacman)
+      and `pre_update_cmd` / `post_update_cmd` hooks in host Policy.
+  - **Linux & Docker management (`rpc` / `rpc_res` over agent WS)**:
+    - **Services tab**: list/filter systemd & OpenRC services, start/stop/restart/enable/disable, view unit logs.
+    - **Docker tab**: list containers, start/stop/restart/pull/remove, view container logs, `docker system prune`.
+    - **Processes tab**: sort by CPU% or MEM% (with BusyBox `ps` fallback), search, send `SIGTERM`/`SIGKILL`
+      (guards against PID 1 and agent PID).
+    - **Power controls**: host poweroff (`shutdown` job + Discord `/poweroff` with approval buttons).
+  - **Agent & fleet management**:
+    - One-click agent self-update (`agent_update` job: downloads `/agent/uc-agent.py`, verifies with
+      `py_compile`, atomically replaces itself, and restarts via `os.execv`), plus dashboard badge/button
+      when connected hosts lag behind `BUNDLED_AGENT_VERSION`.
+    - Multi-init `agent/install.sh`: supports `systemd`, `OpenRC` (`/etc/init.d/uc-agent`), and `cron`
+      (`@reboot` + 5-min watchdog) fallback.
+    - Host `tags` (`#prod`, `#vps`, etc.) with dashboard tag filter, search, and `POST /api/bulk` multi-host
+      actions (check, upgrade, security upgrade, clean, agent update, reboot, fleet shell command).
+- Expanded `test/hub.test.js` and `test/test_agent.py` to cover cron/window logic, tags, policies, RPCs,
+  selective upgrades, hooks/excludes, validation guards, and bulk actions; updated docs.

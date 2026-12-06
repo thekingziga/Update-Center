@@ -24,7 +24,7 @@ Supported systems:
 | Fedora, RHEL / Rocky / Alma 8+, CentOS Stream | dnf / yum | Reboot detection uses `needs-restarting` (dnf-utils) |
 | Arch Linux, Manjaro | pacman | Uses `checkupdates` (pacman-contrib) when installed |
 | openSUSE Leap / Tumbleweed | zypper | |
-| Alpine | apk | No systemd: start the agent with OpenRC/your init |
+| Alpine | apk | Installer sets up an OpenRC service (`/etc/init.d/uc-agent`) automatically |
 
 The agent needs **python3** (preinstalled on Debian/Ubuntu/Raspberry Pi OS; the script installs it otherwise).
 
@@ -38,7 +38,7 @@ What it does:
 1. installs `python3` if missing,
 2. downloads the agent to `/opt/update-center/uc-agent.py`,
 3. enrolls the server with the one-time token and stores its own secret in `/etc/update-center/agent.json` (mode 600),
-4. creates and starts the systemd service `uc-agent`.
+4. creates and starts the service automatically (`systemd`, `OpenRC`, or `cron` `@reboot` fallback).
 
 No `curl`? Use `wget -qO- https://hub.example.com/install.sh | sudo sh -s -- --hub … --token …`.
 
@@ -88,7 +88,8 @@ A healthy log contains `connected to https://hub.example.com`.
 
 ## Updating the agent
 
-- **Option A:** re-run the installer **without** `--token` (keeps the enrollment):
+- **From the web UI (easiest):** click **⬆ Update agents** on the dashboard (or **Update agent** / **Re-sync agent** on a host page). The agent downloads `/agent/uc-agent.py` from the hub, verifies syntax with `py_compile`, replaces itself atomically, and restarts in-place.
+- **Option A (CLI):** re-run the installer **without** `--token` (keeps the enrollment):
   ```bash
   curl -fsSL https://hub.example.com/install.sh | sudo sh -s -- --hub https://hub.example.com
   ```

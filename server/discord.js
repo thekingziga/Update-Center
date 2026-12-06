@@ -3,9 +3,12 @@ import {
   Client, GatewayIntentBits, REST, Routes, SlashCommandBuilder,
   ActionRowBuilder, ButtonBuilder, ButtonStyle, MessageFlags,
 } from 'discord.js';
-import { listHosts, findHostByName } from './db.js';
+import { listHosts, findHostByName, now } from './db.js';
 import { publicHost } from './agents.js';
-import { startJob, refreshHost, requestApproval, decideApproval, pendingApprovals } from './actions.js';
+import {
+  startJob, refreshHost, requestApproval, decideApproval, pendingApprovals,
+  scheduleOneTimeReboot, cancelScheduledReboot,
+} from './actions.js';
 
 const { DISCORD_TOKEN, DISCORD_CHANNEL_ID, DISCORD_GUILD_ID, DISCORD_WEBHOOK_URL, PUBLIC_URL } = process.env;
 const allowed = new Set((process.env.DISCORD_ALLOWED_USERS || '').split(',').map((s) => s.trim()).filter(Boolean));
@@ -37,7 +40,8 @@ export function hostLine(h) {
   const sec = inv.updates?.filter((u) => u.security).length || 0;
   const m = h.metrics || {};
   const disk = Math.max(0, ...(m.disks || []).map((d) => d.pct));
-  return `${h.online ? '🟢' : '🔴'} **${h.name}** — ${h.info.os || '?'} · ${n} updates${sec ? ` (${sec} sec)` : ''}`
+  const tags = h.tags?.length ? ` [${h.tags.join(', ')}]` : '';
+  return `${h.online ? '🟢' : '🔴'} **${h.name}**${tags} — ${h.info.os || '?'} · ${n} updates${sec ? ` (${sec} sec)` : ''}`
     + `${inv.reboot_required ? ' · ⚠️ reboot needed' : ''}`
     + (h.online ? ` · cpu ${m.cpu_pct ?? '?'}% · mem ${m.mem_pct ?? '?'}% · disk ${disk}%` : '');
 }
@@ -50,6 +54,10 @@ const commands = [
   new SlashCommandBuilder().setName('update').setDescription('Install updates now').addStringOption(hostOpt)
     .addBooleanOption((o) => o.setName('security_only').setDescription('Only security updates')),
   new SlashCommandBuilder().setName('reboot').setDescription('Reboot a host (asks for confirmation)').addStringOption(hostOpt),
+  new SlashCommandBuilder().setName('schedule-reboot').setDescription('Schedule or cancel a reboot in N minutes (0 = cancel)')
+    .addStringOption(hostOpt)
+    .addIntegerOption((o) => o.setName('minutes').setDescription('Minutes from now (0 to cancel)').setRequired(true).setMinValue(0).setMaxValue(10080)),
+  new SlashCommandBuilder().setName('poweroff').setDescription('Power off a host (asks for confirmation)').addStringOption(hostOpt),
   new SlashCommandBuilder().setName('approvals').setDescription('Show pending approvals'),
 ];
 
@@ -70,9 +78,13 @@ async function onCommand(i) {
   if (!host) return reply('Unknown host.', { flags: MessageFlags.Ephemeral });
   if (i.commandName === 'status') {
     const inv = host.inventory;
+    const p = host.policy;
     const pkgs = (inv.updates || []).slice(0, 25).map((u) => `${u.security ? '🔒' : '•'} ${u.name} ${u.version || ''}`).join('\n');
-    return reply(`${hostLine(host)}\nKernel ${host.info.kernel || '?'} · uptime ${Math.round((host.metrics.uptime || 0) / 3600)}h`
-      + `\nPolicy: auto-update ${host.policy.auto_update ? `at ${host.policy.time}` : 'off'}, reboot: ${host.policy.reboot}`
+    const sched = p.auto_update ? (p.schedule_mode === 'cron' ? `cron \`${p.cron}\`` : `at ${p.time}`) : 'off';
+    const rmode = p.reboot === 'window' ? `window ${p.reboot_window_start}–${p.reboot_window_end}` : p.reboot;
+    const nextReb = host.state.scheduled_reboot_at ? `\nScheduled reboot: ${new Date(host.state.scheduled_reboot_at).toLocaleString()}` : '';
+    return reply(`${hostLine(host)}\nKernel ${host.info.kernel || '?'} · Agent v${host.info.agent_version || '?'} · uptime ${Math.round((host.metrics.uptime || 0) / 3600)}h`
+      + `\nPolicy: auto-update ${sched}, reboot: ${rmode}${nextReb}`
       + (pkgs ? `\n\`\`\`\n${pkgs}\n\`\`\`` : ''));
   }
   if (i.commandName === 'check') { refreshHost(host.id); return reply(`🔍 Checking updates on **${host.name}**…`); }
@@ -83,6 +95,21 @@ async function onCommand(i) {
   if (i.commandName === 'reboot') {
     requestApproval(host.id, 'reboot', `requested by ${i.user.username} via Discord`);
     return reply(`Reboot of **${host.name}** needs confirmation — use the buttons on the approval message.`,
+      { flags: MessageFlags.Ephemeral });
+  }
+  if (i.commandName === 'schedule-reboot') {
+    const mins = i.options.getInteger('minutes');
+    if (mins === 0) {
+      cancelScheduledReboot(host.id, by);
+      return reply(`Cancelled scheduled reboot on **${host.name}**.`);
+    }
+    const at = now() + mins * 60_000;
+    scheduleOneTimeReboot(host.id, at, by);
+    return reply(`🕒 Scheduled reboot of **${host.name}** in ${mins} min (${new Date(at).toLocaleString()}).`);
+  }
+  if (i.commandName === 'poweroff') {
+    requestApproval(host.id, 'shutdown', `poweroff requested by ${i.user.username} via Discord`);
+    return reply(`Poweroff of **${host.name}** needs confirmation — use the buttons on the approval message.`,
       { flags: MessageFlags.Ephemeral });
   }
 }

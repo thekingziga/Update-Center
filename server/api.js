@@ -1,10 +1,19 @@
 // REST API. All /api routes except setup/login/agent-enroll require a session.
 import { randomUUID } from 'node:crypto';
-import { db, now, getHost, listHosts, setHostJson, jobRow, DEFAULT_POLICY } from './db.js';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { db, now, getHost, listHosts, setHostJson, jobRow, logEvent, DEFAULT_POLICY } from './db.js';
 import * as auth from './auth.js';
-import { publicHost, metricsHistory, disconnectAgent } from './agents.js';
-import { startJob, refreshHost, decideApproval, pendingApprovals, clearCompletedJobs, JOB_KINDS } from './actions.js';
+import { publicHost, metricsHistory, disconnectAgent, rpcAgent } from './agents.js';
+import {
+  startJob, refreshHost, decideApproval, pendingApprovals, clearCompletedJobs,
+  scheduleOneTimeReboot, cancelScheduledReboot, JOB_KINDS,
+} from './actions.js';
 import { broadcast } from './ui.js';
+import { isValidCron } from './cron.js';
+
+const AGENT_SRC = readFileSync(resolve(import.meta.dirname, '..', 'agent', 'uc-agent.py'), 'utf8');
+export const BUNDLED_AGENT_VERSION = /^VERSION\s*=\s*"([^"]+)"/m.exec(AGENT_SRC)?.[1] || '0.2.0';
 
 export class HttpError extends Error {
   constructor(status, message) { super(message); this.status = status; }
@@ -21,23 +30,50 @@ export function clientIp(req) {
   return process.env.TRUST_PROXY === '1' && req.headers['x-forwarded-for']?.split(',')[0].trim() || req.socket.remoteAddress;
 }
 
+const isHHMM = (v) => typeof v === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(v);
+const isDays = (v) => Array.isArray(v) && v.every((d) => Number.isInteger(d) && d >= 0 && d <= 6);
+const SAFE_PKG_RE = /^[A-Za-z0-9][A-Za-z0-9.+_:~-]{0,127}$/;
+
 function validatePolicy(input, current) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) bad('policy must be an object');
   const p = { ...current };
   for (const [k, v] of Object.entries(input)) {
     if (!(k in DEFAULT_POLICY)) bad(`unknown policy field ${k}`);
     const ok = {
-      auto_update: typeof v === 'boolean', security_only: typeof v === 'boolean', alert_offline: typeof v === 'boolean',
-      days: Array.isArray(v) && v.every((d) => Number.isInteger(d) && d >= 0 && d <= 6),
-      time: typeof v === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(v),
-      reboot: ['auto', 'ask', 'never'].includes(v),
+      auto_update: typeof v === 'boolean',
+      schedule_mode: ['simple', 'cron'].includes(v),
+      days: isDays(v),
+      time: isHHMM(v),
+      cron: typeof v === 'string' && isValidCron(v),
+      security_only: typeof v === 'boolean',
+      autoremove: typeof v === 'boolean',
+      exclude_packages: Array.isArray(v) && v.length <= 200 && v.every((x) => typeof x === 'string' && SAFE_PKG_RE.test(x)),
+      pre_update_cmd: typeof v === 'string' && v.length <= 2000,
+      post_update_cmd: typeof v === 'string' && v.length <= 2000,
+      reboot: ['auto', 'window', 'ask', 'never'].includes(v),
+      reboot_window_start: isHHMM(v),
+      reboot_window_end: isHHMM(v),
+      scheduled_reboot: typeof v === 'boolean',
+      reboot_schedule_mode: ['simple', 'cron'].includes(v),
+      reboot_days: isDays(v),
+      reboot_time: isHHMM(v),
+      reboot_cron: typeof v === 'string' && isValidCron(v),
+      reboot_only_if_needed: typeof v === 'boolean',
       check_hours: Number.isInteger(v) && v >= 1 && v <= 168,
+      alert_offline: typeof v === 'boolean',
       alert_disk_pct: Number.isInteger(v) && v >= 0 && v <= 100,
     }[k];
     if (!ok) bad(`invalid value for ${k}`);
-    p[k] = v;
+    p[k] = typeof v === 'string' && (k === 'cron' || k === 'reboot_cron') ? v.trim() : v;
   }
   return p;
+}
+
+function validateTags(tags) {
+  if (!Array.isArray(tags) || tags.length > 16) bad('tags: up to 16 items');
+  const clean = [...new Set(tags.map((t) => String(t).trim().toLowerCase()).filter(Boolean))];
+  if (!clean.every((t) => /^[\w.-]{1,24}$/.test(t))) bad('tags: 1-24 letters, digits, . _ -');
+  return clean;
 }
 
 const routes = [];
@@ -50,7 +86,11 @@ const route = (method, path, handler, { public: isPublic = false } = {}) => {
 const hostOr404 = (id) => getHost(id) || (() => { throw new HttpError(404, 'host not found'); })();
 
 // --- session ---------------------------------------------------------------
-route('GET', '/api/state', ({ user }) => ({ setup_needed: !auth.hasUsers(), user }), { public: true });
+route('GET', '/api/state', ({ user }) => ({
+  setup_needed: !auth.hasUsers(),
+  user,
+  agent_version: BUNDLED_AGENT_VERSION,
+}), { public: true });
 
 route('POST', '/api/setup', ({ body, req, res }) => {
   if (auth.hasUsers()) throw new HttpError(403, 'already set up');
@@ -107,6 +147,7 @@ route('PATCH', '/api/hosts/:id', ({ params, body }) => {
     if (clash) throw new HttpError(409, 'another host already uses that name');
     db.prepare('UPDATE hosts SET name = ? WHERE id = ?').run(body.name, host.id);
   }
+  if (body.tags !== undefined) setHostJson(host.id, 'tags', validateTags(body.tags));
   if (body.policy !== undefined) setHostJson(host.id, 'policy', validatePolicy(body.policy, host.policy));
   const updated = publicHost(getHost(host.id));
   broadcast({ type: 'host_update', host: updated });
@@ -138,6 +179,74 @@ route('DELETE', '/api/hosts/:id/jobs', ({ params }) => {
   hostOr404(params.id);
   const deleted = clearCompletedJobs(params.id);
   return { ok: true, deleted };
+});
+
+route('POST', '/api/hosts/:id/schedule-reboot', ({ params, body, user }) => {
+  hostOr404(params.id);
+  try { return scheduleOneTimeReboot(params.id, Number(body.at), `web:${user.username}`); }
+  catch (e) { throw new HttpError(400, e.message); }
+});
+
+route('DELETE', '/api/hosts/:id/schedule-reboot', ({ params, user }) => {
+  hostOr404(params.id);
+  return cancelScheduledReboot(params.id, `web:${user.username}`);
+});
+
+const ALLOWED_RPC = new Set([
+  'services_list', 'service_action', 'service_logs',
+  'docker_list', 'docker_action', 'docker_logs',
+  'procs_list', 'proc_kill', 'pkg_hold',
+]);
+
+route('POST', '/api/hosts/:id/rpc', async ({ params, body, user }) => {
+  const host = hostOr404(params.id);
+  const action = String(body.action || '');
+  if (!ALLOWED_RPC.has(action)) bad('unknown rpc action');
+  const p = body.params && typeof body.params === 'object' && !Array.isArray(body.params) ? body.params : {};
+  try {
+    const res = await rpcAgent(host.id, action, p);
+    if (action === 'service_action') {
+      broadcast({ type: 'event', event: logEvent(host.id, 'info', `⚙️ **${host.name}**: service \`${p.unit}\` ${p.action} by web:${user.username}.`) });
+    } else if (action === 'docker_action') {
+      const target = p.action === 'prune' ? 'system prune' : `container \`${p.container}\` ${p.action}`;
+      broadcast({ type: 'event', event: logEvent(host.id, 'info', `🐳 **${host.name}**: docker ${target} by web:${user.username}.`) });
+    } else if (action === 'proc_kill') {
+      broadcast({ type: 'event', event: logEvent(host.id, 'warn', `🛑 **${host.name}**: sent SIG${p.signal || 'TERM'} to PID ${p.pid} by web:${user.username}.`) });
+    } else if (action === 'pkg_hold') {
+      broadcast({ type: 'event', event: logEvent(host.id, 'info', `📌 **${host.name}**: package \`${p.package}\` ${p.hold ? 'held' : 'unheld'} by web:${user.username}.`) });
+    }
+    return res;
+  } catch (e) {
+    throw new HttpError(409, e.message);
+  }
+});
+
+// --- fleet bulk actions ------------------------------------------------------
+const BULK_ACTIONS = new Set(['refresh', 'upgrade', 'security_upgrade', 'autoremove', 'exec', 'reboot', 'agent_update']);
+
+route('POST', '/api/bulk', ({ body, user }) => {
+  if (!Array.isArray(body.host_ids) || !body.host_ids.length) bad('host_ids required');
+  if (!BULK_ACTIONS.has(body.action)) bad('unknown bulk action');
+  const by = `web:${user.username}`;
+  const results = [];
+  for (const id of [...new Set(body.host_ids.map(String))]) {
+    const h = getHost(id);
+    if (!h) { results.push({ host_id: id, ok: false, error: 'host not found' }); continue; }
+    try {
+      if (body.action === 'refresh') {
+        refreshHost(id);
+        results.push({ host_id: id, name: h.name, ok: true });
+      } else {
+        const kind = body.action === 'security_upgrade' ? 'upgrade' : body.action;
+        const params = body.action === 'security_upgrade' ? { security_only: true } : (body.params || {});
+        const job = startJob(id, kind, params, by);
+        results.push({ host_id: id, name: h.name, ok: true, job_id: job.id });
+      }
+    } catch (e) {
+      results.push({ host_id: id, name: h.name, ok: false, error: e.message });
+    }
+  }
+  return { results };
 });
 
 // --- jobs, approvals, events -------------------------------------------------

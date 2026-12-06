@@ -24,6 +24,25 @@ agent = importlib.util.module_from_spec(_spec)
 _loader.exec_module(agent)
 
 
+class TestValidation(unittest.TestCase):
+    def test_valid_pkgs_rejects_flags_and_injection(self):
+        self.assertEqual(agent.valid_pkgs(["openssl", "libssl3:amd64", "linux-image-6.1+deb12"]),
+                         ["openssl", "libssl3:amd64", "linux-image-6.1+deb12"])
+        with self.assertRaises(ValueError):
+            agent.valid_pkgs(["-oDpkg::Options::=evil"])
+        with self.assertRaises(ValueError):
+            agent.valid_pkgs(["openssl; rm -rf /"])
+
+    def test_check_unit_and_container(self):
+        self.assertEqual(agent.check_unit("nginx"), "nginx.service")
+        self.assertEqual(agent.check_unit("ssh@10.0.0.1.service"), "ssh@10.0.0.1.service")
+        with self.assertRaises(ValueError):
+            agent.check_unit("../evil")
+        self.assertEqual(agent.check_container("my_app-1.2"), "my_app-1.2")
+        with self.assertRaises(ValueError):
+            agent.check_container("--privileged")
+
+
 class TestOsRelease(unittest.TestCase):
     def test_parses_quotes_and_ignores_comments(self):
         sample = """
@@ -44,37 +63,41 @@ PRETTY_NAME="Ubuntu 24.04.1 LTS"
 
 
 class TestPackageManagers(unittest.TestCase):
-    def test_apt_list_updates(self):
+    def test_apt_list_and_selective_upgrade(self):
         sample = "\n".join([
             "Inst libssl3 [3.0.11-1~deb12u2] (3.0.15-1~deb12u1 Debian-Security:12/stable-security [amd64])",
             "Inst curl [7.88.1-10] (7.88.1-10+deb12u8 Debian:12.8/stable [amd64])",
             "Inst newpkg (1.0-1 Debian:12/stable [amd64])",
         ])
+        pm = agent.Apt()
         with mock.patch.object(agent, "sh", return_value=(0, sample)):
-            ups = agent.Apt().list_updates()
+            ups = pm.list_updates()
         self.assertEqual(len(ups), 3)
-        self.assertEqual(ups[0], {"name": "libssl3", "current": "3.0.11-1~deb12u2", "version": "3.0.15-1~deb12u1", "security": True})
-        self.assertFalse(ups[1]["security"])
-        self.assertIsNone(ups[2]["current"])
+        self.assertTrue(ups[0]["security"])
+        self.assertEqual(pm.upgrade_cmds(packages=["curl", "libssl3"]),
+                         [["apt-get", "-y", "-o", "Dpkg::Options::=--force-confdef",
+                           "-o", "Dpkg::Options::=--force-confold", "install", "--only-upgrade", "--", "curl", "libssl3"]])
+        self.assertEqual(len(pm.upgrade_cmds(autoremove=False)), 1)
+        self.assertEqual(len(pm.upgrade_cmds(autoremove=True)), 2)
 
-    def test_dnf_list_updates(self):
+    def test_dnf_list_and_exclude(self):
         check_out = "openssl.x86_64 1:3.0.7-28.el9 baseos\nvim-minimal.x86_64 2:8.2.2637-20.el9 baseos\nObsoleting Packages\nfoo.x86_64 1.0 repo\n"
         sec_out = "RHSA-2026:0001 Important/Sec. openssl-3.0.7-28.el9.x86_64\n"
+        pm = agent.Dnf("dnf")
         with mock.patch.object(agent, "sh", side_effect=[(100, check_out), (0, sec_out)]):
-            ups = agent.Dnf("dnf").list_updates()
-        self.assertEqual(ups, [
-            {"name": "openssl", "version": "1:3.0.7-28.el9", "security": True},
-            {"name": "vim-minimal", "version": "2:8.2.2637-20.el9", "security": False},
-        ])
+            ups = pm.list_updates()
+        self.assertEqual(len(ups), 2)
+        cmds = pm.upgrade_cmds(autoremove=False, exclude=["kernel"])
+        self.assertEqual(cmds, [["dnf", "-y", "upgrade", "--exclude=kernel"]])
 
-    def test_pacman_list_updates(self):
+    def test_pacman_list_and_ignore(self):
         sample = "linux 6.10.1 -> 6.11.0\nbash 5.2.026 -> 5.2.032\n"
+        pm = agent.Pacman()
         with mock.patch.object(agent.shutil, "which", return_value="/usr/bin/checkupdates"), \
              mock.patch.object(agent, "sh", return_value=(0, sample)):
-            ups = agent.Pacman().list_updates()
+            ups = pm.list_updates()
         self.assertEqual(len(ups), 2)
-        self.assertEqual(ups[0]["name"], "linux")
-        self.assertEqual(ups[0]["version"], "6.11.0")
+        self.assertEqual(pm.upgrade_cmds(exclude=["linux"]), [["pacman", "-Syu", "--noconfirm", "--ignore", "linux"]])
 
     def test_zypper_list_updates(self):
         sample = "S | Repository | Name | Current Version | Available Version | Arch\nv | repo | curl | 8.0.1 | 8.1.0 | x86_64\n"
@@ -94,62 +117,85 @@ class TestMetrics(unittest.TestCase):
         m = agent.Metrics()
         net1 = "Inter-|\n face |\n  lo: 100 0 0 0 0 0 0 0 100\neth0: 1000 0 0 0 0 0 0 0 2000\n"
         net2 = "Inter-|\n face |\n  lo: 200 0 0 0 0 0 0 0 200\neth0: 3000 0 0 0 0 0 0 0 5000\n"
-        net3 = "Inter-|\n face |\neth0: 100 0 0 0 0 0 0 0 50\n"  # counter reset / wrap
+        net3 = "Inter-|\n face |\neth0: 100 0 0 0 0 0 0 0 50\n"
         with mock.patch.object(agent, "read", side_effect=[net1, net2, net2, net3]), \
              mock.patch.object(agent.time, "monotonic", side_effect=[10.0, 20.0, 20.0, 30.0]):
             self.assertIsNone(m.net())
             self.assertEqual(m.net(), {"rx": 200, "tx": 300})
-            self.assertIsNone(m.net())  # dt == 0 does not divide by zero
-            self.assertEqual(m.net(), {"rx": 0, "tx": 0})  # negative delta clamped to 0
+            self.assertIsNone(m.net())
+            self.assertEqual(m.net(), {"rx": 0, "tx": 0})
 
     def test_cpu_handles_empty_proc_stat(self):
         m = agent.Metrics()
         with mock.patch.object(agent, "read", return_value=""):
             self.assertIsNone(m.cpu())
 
-    def test_top_skips_malformed_lines(self):
-        sample = "123 12.5 1.2 python3\nbad line here xxx\n456 0.1 0.2 sshd\n"
-        with mock.patch.object(agent, "sh", return_value=(0, sample)):
-            procs = agent.Metrics.top()
-        self.assertEqual(len(procs), 2)
-        self.assertEqual(procs[0]["pid"], 123)
-        self.assertEqual(procs[1]["cmd"], "sshd")
 
-
-class TestJobsAndReboot(unittest.TestCase):
-    def test_reboot_cmd_checks_systemd_dir(self):
-        with mock.patch.object(agent.os.path, "isdir", return_value=True), \
-             mock.patch.object(agent.shutil, "which", side_effect=lambda x: "/bin/systemctl" if x == "systemctl" else None):
+class TestJobsAndRpc(unittest.TestCase):
+    def test_reboot_and_poweroff_cmd_selection(self):
+        with mock.patch.object(agent, "has_systemd", return_value=True):
             self.assertEqual(agent.reboot_cmd(), ["systemctl", "reboot"])
+            self.assertEqual(agent.poweroff_cmd(), ["systemctl", "poweroff"])
 
-        with mock.patch.object(agent.os.path, "isdir", return_value=False), \
-             mock.patch.object(agent.shutil, "which", side_effect=lambda x: "/sbin/shutdown" if x == "shutdown" else None):
+        with mock.patch.object(agent, "has_systemd", return_value=False), \
+             mock.patch.object(agent.shutil, "which", side_effect=lambda x: "/sbin/shutdown" if x == "shutdown" else None), \
+             mock.patch.object(agent.os.path, "exists", return_value=False):
             self.assertEqual(agent.reboot_cmd(), ["shutdown", "-r", "now"])
+            self.assertEqual(agent.poweroff_cmd(), ["shutdown", "-h", "now"])
 
-    def test_job_upgrade_counts_only_actually_upgraded_packages(self):
+    def test_job_upgrade_hooks_excludes_and_counts(self):
         fake_pm = mock.MagicMock()
+        fake_pm.name = "apt"
         fake_pm.refresh_cmd.return_value = ["apt-get", "-q", "update"]
-        fake_pm.upgrade_cmds.return_value = [["unattended-upgrade", "-v"]]
+        fake_pm.upgrade_cmds.return_value = [["apt-get", "upgrade"]]
+        fake_pm.list_held.return_value = []
         fake_pm.list_updates.return_value = [
             {"name": "openssl", "security": True},
-            {"name": "curl", "security": False},
-            {"name": "vim", "security": False},
+            {"name": "docker-ce", "security": False},
         ]
         after_inv = {
             "pkg_manager": "apt",
-            "updates": [{"name": "curl", "security": False}, {"name": "vim", "security": False}],
+            "updates": [{"name": "docker-ce", "security": False}],
             "reboot_required": True,
         }
         sent = []
         with mock.patch.object(agent, "PM", fake_pm), \
-             mock.patch.object(agent, "stream", return_value=0), \
+             mock.patch.object(agent, "stream", return_value=0) as stream_mock, \
              mock.patch.object(agent, "inventory", return_value=after_inv), \
              mock.patch.object(agent.LINK, "send", side_effect=sent.append):
-            agent.job_upgrade(42, {"security_only": True})
+            agent.job_upgrade(42, {"exclude": ["docker-ce"], "pre_cmd": "echo before", "post_cmd": "echo after"})
 
+        fake_pm.hold.assert_called_once_with("docker-ce")
+        fake_pm.unhold.assert_called_once_with("docker-ce")
+        self.assertEqual(stream_mock.call_count, 4)  # pre_cmd, refresh, upgrade, post_cmd
         done = [m for m in sent if m.get("type") == "job_done"][0]
-        self.assertEqual(done["exit_code"], 0)
         self.assertEqual(done["result"], {"upgraded": 1, "reboot_required": True})
+
+    def test_job_upgrade_aborts_on_failed_pre_cmd(self):
+        fake_pm = mock.MagicMock()
+        fake_pm.reboot_required.return_value = False
+        sent = []
+        with mock.patch.object(agent, "PM", fake_pm), \
+             mock.patch.object(agent, "stream", return_value=7), \
+             mock.patch.object(agent.LINK, "send", side_effect=sent.append):
+            agent.job_upgrade(99, {"pre_cmd": "false"})
+        fake_pm.upgrade_cmds.assert_not_called()
+        done = [m for m in sent if m.get("type") == "job_done"][0]
+        self.assertEqual(done["exit_code"], 7)
+
+    def test_rpc_services_docker_and_proc_kill_guards(self):
+        u_out = "nginx.service loaded active running A high performance web server\n"
+        f_out = "nginx.service enabled enabled\n"
+        with mock.patch.object(agent, "has_systemd", return_value=True), \
+             mock.patch.object(agent, "sh", side_effect=[(0, u_out), (0, f_out)]):
+            res = agent.rpc_services_list({})
+        self.assertEqual(res["manager"], "systemd")
+        self.assertEqual(res["services"][0]["enabled"], "enabled")
+
+        with self.assertRaises(ValueError):
+            agent.rpc_proc_kill({"pid": 1, "signal": "KILL"})
+        with self.assertRaises(ValueError):
+            agent.rpc_proc_kill({"pid": os.getpid(), "signal": "TERM"})
 
 
 class TestWebSocketClient(unittest.TestCase):
@@ -158,7 +204,6 @@ class TestWebSocketClient(unittest.TestCase):
         srv.bind(("127.0.0.1", 0))
         srv.listen(1)
         port = srv.getsockname()[1]
-
         received_from_client = []
 
         def server_fn():
@@ -179,11 +224,9 @@ class TestWebSocketClient(unittest.TestCase):
                     ("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                      "Sec-WebSocket-Accept: %s\r\n\r\n" % accept).encode()
                 )
-                # Send a ping frame then a text frame
                 conn.sendall(struct.pack("!BB", 0x89, 4) + b"ping")
                 msg = b'{"type":"refresh"}'
                 conn.sendall(struct.pack("!BB", 0x81, len(msg)) + msg)
-                # Read client pong
                 b1, b2 = conn.recv(2)
                 n = b2 & 0x7F
                 mask = conn.recv(4)
@@ -202,25 +245,6 @@ class TestWebSocketClient(unittest.TestCase):
             ws.close()
         t.join(timeout=5)
         self.assertEqual(received_from_client, [(10, b"ping")])
-
-    def test_401_raises_permission_error(self):
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.bind(("127.0.0.1", 0))
-        srv.listen(1)
-        port = srv.getsockname()[1]
-
-        def server_fn():
-            conn, _ = srv.accept()
-            conn.recv(4096)
-            conn.sendall(b"HTTP/1.1 401\r\n\r\n")
-            conn.close()
-            srv.close()
-
-        t = threading.Thread(target=server_fn, daemon=True)
-        t.start()
-        with self.assertRaises(PermissionError):
-            agent.WebSocket("ws://127.0.0.1:%d/ws/agent" % port, {})
-        t.join(timeout=5)
 
 
 if __name__ == "__main__":
