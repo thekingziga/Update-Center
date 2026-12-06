@@ -271,11 +271,12 @@ route('POST', '/api/enroll-tokens', ({ req, body }) => {
   db.prepare('INSERT INTO enroll_tokens (token_hash, label, expires_at) VALUES (?, ?, ?)')
     .run(auth.sha256(token), String(body.label || '').slice(0, 64), now() + 24 * 3600e3);
   const base = baseUrl(req);
-  const image = process.env.AGENT_IMAGE || 'thekingziga/update-center-agent:latest';
+  const debUrl = `${base}/agent/update-center-agent.deb`;
   return {
     token, expires_in_h: 24,
+    deb_url: debUrl,
     command: `curl -fsSL ${base}/install.sh | sudo sh -s -- --hub ${base} --token ${token}`,
-    docker_command: `docker run -d --name uc-agent --restart unless-stopped --privileged --pid host -e UC_HUB=${base} -e UC_TOKEN=${token} ${image}`,
+    deb_command: `curl -fsSL ${debUrl} -o /tmp/uc-agent.deb && sudo apt-get install -y /tmp/uc-agent.deb && rm -f /tmp/uc-agent.deb && sudo uc-agent enroll --hub ${base} --token ${token} && sudo systemctl enable --now uc-agent`,
   };
 });
 

@@ -10,6 +10,7 @@ import { startScheduler } from './scheduler.js';
 import { startDiscordBot, stopDiscordBot } from './discord.js';
 import { failOrphanedJobs } from './actions.js';
 import { closeDb } from './db.js';
+import { getAgentDeb } from './deb.js';
 
 const root = resolve(import.meta.dirname, '..');
 const PORT = Number(process.env.PORT || 8080);
@@ -33,6 +34,18 @@ const SECURITY_HEADERS = {
 async function serveStatic(req, res, pathname) {
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     res.writeHead(405, { Allow: 'GET, HEAD', ...SECURITY_HEADERS }).end('method not allowed');
+    return;
+  }
+  if (pathname === '/agent/update-center-agent.deb') {
+    const { filename, buffer } = getAgentDeb();
+    res.writeHead(200, {
+      'Content-Type': 'application/vnd.debian.binary-package',
+      'Content-Disposition': `attachment; filename="${filename}"`,
+      'Content-Length': buffer.length,
+      'Cache-Control': 'no-cache',
+      ...SECURITY_HEADERS,
+    });
+    res.end(req.method === 'HEAD' ? undefined : buffer);
     return;
   }
   const pub = join(root, 'public');

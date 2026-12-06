@@ -48,9 +48,8 @@ web page — and from Discord:
      │ VPS #1   │               │ VPS #2   │                │ RPi 4    │
      └──────────┘               └──────────┘                └──────────┘
 ```
-- **Hub** — one instance; website, API, schedules, Discord. Docker image `thekingziga/update-center-hub`.
-- **Agent** — tiny Python script (standard library only) running as root on each server, installed by a one-line
-  script or as the Docker image `thekingziga/update-center-agent`.
+- **Hub** — one instance in Docker (`thekingziga/update-center-hub`); website, API, schedules, Discord, and dynamic `.deb` package server.
+- **Agent** — lightweight native Linux daemon (`.deb` package on Debian/Ubuntu/Raspberry Pi OS, or native systemd/OpenRC service on other distros) — **no Docker needed on your servers**.
 
 ## Quick start
 
@@ -62,14 +61,16 @@ docker compose up -d --build  # add --profile https (Caddy) and/or --profile aut
 ```
 Open `http://<hub-ip>:8080` and create your admin account.
 
-**2. Add servers:** *Add host* → **Generate install command** → run it on the server:
+**2. Add servers:** *Add host* → **Generate install command** → run it on the Linux machine:
 ```bash
 curl -fsSL https://hub.example.com/install.sh | sudo sh -s -- --hub https://hub.example.com --token <one-time-token>
 ```
-…or as a container:
+…or install the `.deb` package directly on Debian / Ubuntu / Raspberry Pi OS:
 ```bash
-docker run -d --name uc-agent --restart unless-stopped --privileged --pid host \
-  -e UC_HUB=https://hub.example.com -e UC_TOKEN=<one-time-token> thekingziga/update-center-agent
+curl -fsSL https://hub.example.com/agent/update-center-agent.deb -o /tmp/uc-agent.deb
+sudo apt-get install -y /tmp/uc-agent.deb && rm -f /tmp/uc-agent.deb
+sudo uc-agent enroll --hub https://hub.example.com --token <one-time-token>
+sudo systemctl enable --now uc-agent
 ```
 
 **3. Optional:** connect Discord, set auto-update policies — done.
@@ -79,7 +80,7 @@ docker run -d --name uc-agent --restart unless-stopped --privileged --pid host \
 | Guide | |
 |---|---|
 | 📘 [Installing the hub](docs/hub.md) | Docker Compose, automatic HTTPS with Caddy, `docker run`, Node.js + systemd, backup, updating |
-| 🐧 [Installing the agent](docs/agent.md) | Install script or Docker, supported distros, updating, uninstalling, troubleshooting |
+| 🐧 [Installing the agent](docs/agent.md) | Native `.deb` package & universal installer, supported distros, auto-updates, uninstalling |
 | 🤖 [Discord setup](docs/discord.md) | Webhook in 1 minute, or the full bot with commands and approval buttons |
 | 🧭 [Using Update Center](docs/usage.md) | Dashboard, terminal, jobs, policies, approvals |
 | 🔒 [Security](docs/security.md) | How it's protected and a hardening checklist |

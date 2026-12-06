@@ -206,3 +206,24 @@ Discord `/run` (gated), agent self-update.
   secrets in GitHub Settings → Secrets → Actions and click "Re-run all jobs" on the `v0.2.1` workflow run
   (also update `python-version` from `"3.9"` to `"3.12"` in `.github/workflows/ci.yml` via GitHub UI since
   `ubuntu-latest` 24.04 dropped prebuilt Python 3.9).
+
+### 2026-12-06 — Session 6 (v0.2.2 — Hub-only Docker & Native `.deb` Agent Package)
+- User confirmed the GitHub Actions Docker Hub push succeeded, and asked: keep **only the Hub** in Docker —
+  agents should NOT run in Docker, they should be normal `.deb` packages / native Linux apps.
+- Changes (v0.2.2):
+  - **Removed Docker agent**: deleted `agent/Dockerfile`, `agent/docker-compose.yml`, and
+    `agent/docker-entrypoint.sh`; removed `docker_command` and `AGENT_IMAGE` from API, UI, `.env.example`,
+    `scripts/release-docker.sh`, and docs.
+  - **Dynamic native `.deb` package builder (`server/deb.js`, `scripts/build-deb.js`, `agent/build-deb.sh`)**:
+    - Pure Node.js zero-dependency `ar` + `ustar` `.deb` generator builds `update-center-agent_<version>_all.deb`
+      (`Architecture: all` — works on `amd64`, `arm64`, and `armhf` Debian/Ubuntu/Raspberry Pi OS) containing
+      `/opt/update-center/uc-agent.py`, `/usr/local/bin/uc-agent`, `uc-agent.service`, and `postinst` /
+      `prerm` / `postrm` maintainer scripts.
+    - Served live by the Hub at `/agent/update-center-agent.deb` (and buildable offline via `npm run build:deb`
+      or `./agent/build-deb.sh`).
+  - **Upgraded installer & UI**:
+    - `agent/install.sh` automatically installs the `.deb` via `dpkg -i` on Debian/Ubuntu/RPi OS (so `dpkg`/`apt`
+      tracks `update-center-agent`, and `--uninstall` purges it cleanly), while installing native `systemd` /
+      `OpenRC` / `cron` services on Fedora, Arch, openSUSE, and Alpine.
+    - **Add host** page in Web UI now offers: Option A (universal one-line native installer), Option B (direct
+      `.deb` `apt-get install` snippet), and a **⬇ Download .deb** button.

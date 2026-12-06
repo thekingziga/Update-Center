@@ -1,7 +1,9 @@
 #!/bin/sh
-# Update Center agent installer (supports systemd, OpenRC, and cron fallback).
+# Update Center native Linux agent installer.
 #   curl -fsSL https://HUB/install.sh | sudo sh -s -- --hub https://HUB --token TOKEN
-# Re-running without --token updates the agent file and restarts the service.
+# Installs the .deb package on Debian/Ubuntu/Raspberry Pi OS (when dpkg is available),
+# or installs natively with systemd / OpenRC / cron on Fedora/RHEL, Arch, openSUSE, and Alpine.
+# Re-running without --token updates the agent and restarts the service.
 # Uninstall: sh install.sh --uninstall
 set -eu
 
@@ -30,6 +32,9 @@ if [ -n "$UNINSTALL" ]; then
   systemctl disable --now uc-agent 2>/dev/null || true
   rc-service uc-agent stop 2>/dev/null || true
   rc-update del uc-agent default 2>/dev/null || true
+  if command -v dpkg >/dev/null 2>&1 && dpkg -s update-center-agent >/dev/null 2>&1; then
+    dpkg --purge update-center-agent >/dev/null 2>&1 || true
+  fi
   rm -f "$CRONFILE" "$UNIT" "$OPENRC" "$BIN"
   pkill -f "$DIR/uc-agent.py run" 2>/dev/null || true
   rm -rf "$DIR" /etc/update-center
@@ -52,19 +57,30 @@ if ! command -v python3 >/dev/null 2>&1; then
 fi
 
 PY=$(command -v python3)
-mkdir -p "$DIR"
 fetch() { if command -v curl >/dev/null 2>&1; then curl -fsSL "$1" -o "$2"; else wget -qO "$2" "$1"; fi; }
-fetch "$HUB/agent/uc-agent.py" "$DIR/uc-agent.py.new"
-"$PY" -m py_compile "$DIR/uc-agent.py.new" || die "downloaded agent is invalid"
-mv "$DIR/uc-agent.py.new" "$DIR/uc-agent.py"
-chmod 700 "$DIR/uc-agent.py"
-rm -rf "$DIR/__pycache__"
-mkdir -p /usr/local/bin
-cat > "$BIN" <<EOF
+
+INSTALLED_DEB=0
+if command -v dpkg >/dev/null 2>&1 && command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+  TMP_DEB="/tmp/update-center-agent.$$.deb"
+  if fetch "$HUB/agent/update-center-agent.deb" "$TMP_DEB" 2>/dev/null && dpkg -i "$TMP_DEB" >/dev/null 2>&1; then
+    INSTALLED_DEB=1
+  fi
+  rm -f "$TMP_DEB"
+fi
+
+if [ "$INSTALLED_DEB" = "0" ]; then
+  mkdir -p "$DIR" /usr/local/bin
+  fetch "$HUB/agent/uc-agent.py" "$DIR/uc-agent.py.new"
+  "$PY" -m py_compile "$DIR/uc-agent.py.new" || die "downloaded agent is invalid"
+  mv "$DIR/uc-agent.py.new" "$DIR/uc-agent.py"
+  chmod 700 "$DIR/uc-agent.py"
+  rm -rf "$DIR/__pycache__"
+  cat > "$BIN" <<EOF
 #!/bin/sh
 exec "$PY" "$DIR/uc-agent.py" "\$@"
 EOF
-chmod 755 "$BIN"
+  chmod 755 "$BIN"
+fi
 
 if [ ! -f "$CONF" ]; then
   [ -n "$TOKEN" ] || die "--token is required for the first install"
@@ -72,7 +88,8 @@ if [ ! -f "$CONF" ]; then
 fi
 
 if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
-  cat > "$UNIT" <<EOF
+  if [ "$INSTALLED_DEB" = "0" ]; then
+    cat > "$UNIT" <<EOF
 [Unit]
 Description=Update Center agent
 After=network-online.target
@@ -82,16 +99,20 @@ Wants=network-online.target
 ExecStart=$PY $DIR/uc-agent.py run
 Restart=always
 RestartSec=5
-# Do not kill a running upgrade when the agent restarts.
 KillMode=process
 
 [Install]
 WantedBy=multi-user.target
 EOF
-  systemctl daemon-reload
+    systemctl daemon-reload
+  fi
   systemctl enable uc-agent >/dev/null 2>&1
   systemctl restart uc-agent
-  echo "Agent installed and running (systemd): systemctl status uc-agent"
+  if [ "$INSTALLED_DEB" = "1" ]; then
+    echo "Agent installed via .deb package and running: systemctl status uc-agent"
+  else
+    echo "Agent installed and running (systemd): systemctl status uc-agent"
+  fi
 elif [ -x /sbin/openrc-run ] && command -v rc-service >/dev/null 2>&1; then
   cat > "$OPENRC" <<EOF
 #!/sbin/openrc-run

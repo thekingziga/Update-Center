@@ -1,5 +1,6 @@
 node_modules/
 data/
+dist/
 .env
 .context/transcripts/
 __pycache__/

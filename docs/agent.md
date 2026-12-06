@@ -1,11 +1,12 @@
 # Installing the agent on a server
 
-Install the agent on **every server you want to manage** (VPS, Raspberry Pi, home server).
-It opens one **outbound** connection to the hub — no ports to open, works behind NAT / home routers.
+Install the native agent on **every Linux machine you want to manage** (VPS, Raspberry Pi, home server).
+It runs directly on Linux as a native system package / service (no Docker required on managed servers) and opens one **outbound** connection to the hub — no ports to open, works behind NAT / home routers.
 
 - [Before you start](#before-you-start)
-- [Option A — install script (recommended)](#option-a--install-script-recommended)
-- [Option B — Docker container](#option-b--docker-container)
+- [Option A — One-line installer (recommended)](#option-a--one-line-installer-recommended)
+- [Option B — Direct `.deb` package (Debian / Ubuntu / Raspberry Pi OS)](#option-b--direct-deb-package-debian--ubuntu--raspberry-pi-os)
+- [Building a standalone `.deb` offline](#building-a-standalone-deb-offline)
 - [Checking that it works](#checking-that-it-works) · [Updating](#updating-the-agent) · [Uninstalling](#uninstalling) · [Moving to a new hub](#moving-to-a-new-hub) · [Troubleshooting](#troubleshooting)
 
 ## Before you start
@@ -18,101 +19,83 @@ It opens one **outbound** connection to the hub — no ports to open, works behi
 
 Supported systems:
 
-| Distribution | Package manager | Notes |
+| Distribution | Package / Service | Notes |
 |---|---|---|
-| Debian 10+, Ubuntu 20.04+, Raspberry Pi OS | apt | Security-only updates need `unattended-upgrades` |
-| Fedora, RHEL / Rocky / Alma 8+, CentOS Stream | dnf / yum | Reboot detection uses `needs-restarting` (dnf-utils) |
-| Arch Linux, Manjaro | pacman | Uses `checkupdates` (pacman-contrib) when installed |
-| openSUSE Leap / Tumbleweed | zypper | |
-| Alpine | apk | Installer sets up an OpenRC service (`/etc/init.d/uc-agent`) automatically |
+| Debian 10+, Ubuntu 20.04+, Raspberry Pi OS | `.deb` package (`update-center-agent`) + systemd | `Architecture: all` — works on `amd64`, `arm64`, and `armhf` |
+| Fedora, RHEL / Rocky / Alma 8+, CentOS Stream | Native systemd service (`uc-agent`) | Reboot detection uses `needs-restarting` (`dnf-utils`) |
+| Arch Linux, Manjaro | Native systemd service (`uc-agent`) | Uses `checkupdates` (`pacman-contrib`) when installed |
+| openSUSE Leap / Tumbleweed | Native systemd service (`uc-agent`) | |
+| Alpine | Native OpenRC service (`/etc/init.d/uc-agent`) | Configured and started automatically |
 
-The agent needs **python3** (preinstalled on Debian/Ubuntu/Raspberry Pi OS; the script installs it otherwise).
+The agent needs **python3** (standard library only — preinstalled on Debian/Ubuntu/Raspberry Pi OS; installed automatically otherwise).
 
-## Option A — install script (recommended)
+## Option A — One-line installer (recommended)
 
-Copy the command from **Add host** and run it on the server. It looks like this:
+Copy the command from **Add host** and run it on the server:
 ```bash
 curl -fsSL https://hub.example.com/install.sh | sudo sh -s -- --hub https://hub.example.com --token AbCdEf...
 ```
 What it does:
-1. installs `python3` if missing,
-2. downloads the agent to `/opt/update-center/uc-agent.py`,
-3. enrolls the server with the one-time token and stores its own secret in `/etc/update-center/agent.json` (mode 600),
-4. creates and starts the service automatically (`systemd`, `OpenRC`, or `cron` `@reboot` fallback).
+1. Installs `python3` if missing.
+2. On Debian/Ubuntu/Raspberry Pi OS, downloads `/agent/update-center-agent.deb` directly from the hub and installs the `update-center-agent` `.deb` package (`dpkg -i`). On other distros, installs `/opt/update-center/uc-agent.py` and `/usr/local/bin/uc-agent`.
+3. Enrolls the server with the one-time token and stores its secret in `/etc/update-center/agent.json` (mode `600`).
+4. Enables and starts the service (`systemd`, `OpenRC`, or `cron` fallback).
 
 No `curl`? Use `wget -qO- https://hub.example.com/install.sh | sudo sh -s -- --hub … --token …`.
 
-## Option B — Docker container
+## Option B — Direct `.deb` package (Debian / Ubuntu / Raspberry Pi OS)
 
-For servers where you prefer Docker. The container is a small **launcher**: it enters the host's
-namespaces and runs the agent *on the host* (with the host's `python3`), so updates, reboots and the
-terminal act on the real server, not inside a container. That's why it needs `--privileged` and `--pid host`.
+Every running hub dynamically generates and serves a signed-clean `Architecture: all` `.deb` package at `/agent/update-center-agent.deb` (you can also click **⬇ Download .deb** in **Add host**):
 
-**Requirements:** Docker, `python3` on the host, systemd recommended.
-
-**With `docker run`** (copy it from **Add host → Option B**):
 ```bash
-docker run -d --name uc-agent --restart unless-stopped --privileged --pid host \
-  -e UC_HUB=https://hub.example.com \
-  -e UC_TOKEN=AbCdEf... \
-  thekingziga/update-center-agent:latest
+curl -fsSL https://hub.example.com/agent/update-center-agent.deb -o /tmp/uc-agent.deb
+sudo apt-get install -y /tmp/uc-agent.deb && rm -f /tmp/uc-agent.deb
+sudo uc-agent enroll --hub https://hub.example.com --token AbCdEf...
+sudo systemctl enable --now uc-agent
 ```
 
-**With Docker Compose:**
-```bash
-mkdir -p ~/uc-agent && cd ~/uc-agent
-curl -fsSLO https://raw.githubusercontent.com/thekingziga/update-center/main/agent/docker-compose.yml
-cat > .env <<'EOF'
-UC_HUB=https://hub.example.com
-UC_TOKEN=AbCdEf...
-EOF
-docker compose up -d
-docker compose logs -f
-```
-After the first successful start the token is used up and no longer needed (the secret lives on the host in
-`/etc/update-center/agent.json`), so you can delete `UC_TOKEN` from `.env`.
+## Building a standalone `.deb` offline
 
-Notes:
-- Upgrades started from the container run as transient systemd units (`systemd-run`) on the host, so an
-  upgrade that restarts Docker itself cannot kill `apt`/`dpkg` halfway through.
-- Use **either** Option A **or** Option B on a server, not both. The container refuses to start if the
-  `uc-agent` service from Option A is running.
+You can also build `dist/update-center-agent_<version>_all.deb` directly from the repository on any OS (Node.js ≥ 22, no `dpkg-deb` needed):
+```bash
+npm run build:deb
+# or: ./agent/build-deb.sh
+```
 
 ## Checking that it works
 
-- The server appears on the hub dashboard within a few seconds with a green dot.
-- Option A: `systemctl status uc-agent` and `journalctl -u uc-agent -f`.
-- Option B: `docker logs -f uc-agent`.
-
-A healthy log contains `connected to https://hub.example.com`.
+- The server appears on the hub dashboard within seconds with a green dot.
+- Check from CLI:
+  ```bash
+  uc-agent status
+  systemctl status uc-agent
+  journalctl -u uc-agent -f
+  ```
 
 ## Updating the agent
 
-- **Automatic (default):** whenever the hub is updated with a newer `agent/uc-agent.py` (checked by SHA-256 + version), connected agents automatically download, `py_compile`-verify, atomically replace themselves, and restart in-place (`os.execv`). You can toggle this per host in **Policy → Automatically update agent**.
-- **By command (Web UI):** click **⬆ Update agents** on the dashboard, **Update agent** / **Re-sync agent** on a host page, or select hosts in **Bulk actions → Update agent**.
+- **Automatic (default):** whenever the hub is updated with a newer `agent/uc-agent.py` (checked by SHA-256 + version), connected agents automatically download, `py_compile`-verify, atomically replace themselves, and restart in-place (`os.execv`). Toggleable per host in **Policy → Automatically update agent**.
+- **By command (Web UI):** click **⬆ Update agents** on the dashboard, **Update agent** / **Re-sync agent** on a host page, or **Bulk actions → Update agent**.
 - **By command (Discord):** `/update-agent host:all` or `/update-agent host:<name>`.
-- **By command (Linux CLI):** run `sudo uc-agent update` (or `uc-agent status` / `uc-agent version`) directly on the server.
-- **Option A (installer):** re-run the installer **without** `--token` (keeps the enrollment):
+- **By command (Linux CLI):**
   ```bash
-  curl -fsSL https://hub.example.com/install.sh | sudo sh -s -- --hub https://hub.example.com
+  sudo uc-agent update          # or: sudo uc-agent update --force
   ```
-  (You can also run it from the hub's web terminal; the session drops for a moment while the agent restarts.)
-- **Option B:** `docker pull thekingziga/update-center-agent:latest && docker rm -f uc-agent` and start it again
-  without `UC_TOKEN` (Compose: `docker compose pull && docker compose up -d`).
 
 ## Uninstalling
 
-1. In the hub: open the host → **Remove** (this revokes the agent's secret immediately).
+1. In the hub: open the host → **Remove** (revokes the agent's secret immediately).
 2. On the server:
-   - Option A: `curl -fsSL https://hub.example.com/install.sh | sudo sh -s -- --uninstall`
-   - Option B: `docker rm -f uc-agent && sudo rm -rf /opt/update-center /etc/update-center`
+   - Debian / Ubuntu / Raspberry Pi OS (`.deb`): `sudo apt-get purge -y update-center-agent`
+   - Any distro: `curl -fsSL https://hub.example.com/install.sh | sudo sh -s -- --uninstall`
 
 ## Moving to a new hub
 
 Delete the old enrollment and enroll again with a token from the new hub:
 ```bash
 sudo rm /etc/update-center/agent.json
-curl -fsSL https://NEW-HUB/install.sh | sudo sh -s -- --hub https://NEW-HUB --token NEW-TOKEN
+sudo uc-agent enroll --hub https://NEW-HUB --token NEW-TOKEN
+sudo systemctl restart uc-agent
 ```
 
 ## Troubleshooting
@@ -124,11 +107,5 @@ curl -fsSL https://NEW-HUB/install.sh | sudo sh -s -- --hub https://NEW-HUB --to
 | `CERTIFICATE_VERIFY_FAILED` | The hub's HTTPS certificate isn't trusted (self-signed?). Use Caddy/Let's Encrypt or Tailscale with http. |
 | `hub rejected credentials … host removed?` | The host was removed in the UI. Re-enroll (see *Moving to a new hub*). |
 | `WARNING: hub URL is not HTTPS` | Fine on a LAN/VPN; use HTTPS over the internet. |
-| Docker: `run with --pid=host and --privileged` | Add both options — they are required. |
-| Docker: `the host needs python3` | `sudo apt install python3` on the host. |
 | Updates list stays empty on Arch | `sudo pacman -S pacman-contrib` (provides `checkupdates`). |
 | "Security only" fails on Debian/Ubuntu | `sudo apt install unattended-upgrades`. |
-
-Ubuntu and Debian may also run their own automatic `unattended-upgrades`. Keep it (daily security patches)
-or disable it so only Update Center installs updates:
-`sudo systemctl disable --now apt-daily-upgrade.timer`.

@@ -4,7 +4,7 @@
 const $ = (sel, root = document) => root.querySelector(sel);
 const app = $('#app');
 const S = {
-  user: null, agentVersion: '0.2.1', agentSha: '', hosts: new Map(), approvals: [], ws: null, view: null, detail: null,
+  user: null, agentVersion: '0.2.2', agentSha: '', hosts: new Map(), approvals: [], ws: null, view: null, detail: null,
   filterTag: '', search: '', bulkMode: false, selected: new Set(),
 };
 
@@ -1200,19 +1200,23 @@ function prependEvent(box, e) {
 function viewAdd() {
   S.view = 'add';
   app.innerHTML = `<h1>Add a host</h1><div class="card stack" style="margin-top:16px;max-width:860px">
-    <p>Works on Debian, Ubuntu, Raspberry Pi OS, Fedora/RHEL, Arch, openSUSE and Alpine (systemd, OpenRC, or cron). The agent only makes an <b>outbound</b> connection to this hub — no ports to open on the server.</p>
-    <ol><li>Click <b>Generate install command</b> (single-use, valid 24 hours).</li><li>Run it on the server as root.</li><li>The host appears on the dashboard within seconds.</li></ol>
-    <div class="row"><input id="label" placeholder="Label (optional, e.g. rpi4-garage)"><button class="primary" id="gen">Generate install command</button></div>
+    <p>Installs natively as a system package / daemon on Linux (<b>.deb</b> on Debian, Ubuntu & Raspberry Pi OS; native systemd/OpenRC service on Fedora/RHEL, Arch, openSUSE & Alpine). No Docker required on your servers — the agent only makes an <b>outbound</b> connection to this hub.</p>
+    <ol><li>Click <b>Generate install command</b> (single-use, valid 24 hours).</li><li>Run it on the Linux machine as root.</li><li>The host appears on the dashboard within seconds and auto-updates whenever the hub updates.</li></ol>
+    <div class="row">
+      <input id="label" placeholder="Label (optional, e.g. rpi4-garage)">
+      <button class="primary" id="gen">Generate install command</button>
+      <a class="btn" href="/agent/update-center-agent.deb" download>⬇ Download .deb</a>
+    </div>
     <div id="cmd"></div>
     <p class="muted small">Make sure the URL in the command is reachable from the server. Set <code>PUBLIC_URL</code> on the hub (and use HTTPS) for servers on the internet.</p></div>`;
   $('#gen').onclick = run(async () => {
     const r = await api('POST', '/api/enroll-tokens', { label: $('#label').value });
     const box = (title, cmd, i) => `<h3>${title}</h3><div class="copy-box"><code>${esc(cmd)}</code><button data-copy="${i}">Copy</button></div>`;
-    $('#cmd').innerHTML = `<div class="stack">${box('Option A — install script (systemd / OpenRC / cron)', r.command, 0)}
-      ${box('Option B — Docker container (host needs Docker + python3)', r.docker_command, 1)}
-      <p class="muted small">Use only one option per server. The token works once.</p></div>`;
+    $('#cmd').innerHTML = `<div class="stack">${box('Option A — One-line installer (installs .deb on Debian/Ubuntu/RPi OS, native service elsewhere)', r.command, 0)}
+      ${box('Option B — Direct .deb package install (Debian / Ubuntu / Raspberry Pi OS)', r.deb_command, 1)}
+      <p class="muted small">The enrollment token works once. Once connected, the agent runs natively and updates automatically.</p></div>`;
     for (const b of document.querySelectorAll('[data-copy]')) {
-      b.onclick = run(async () => { await copyText([r.command, r.docker_command][b.dataset.copy]); toast('Copied.'); });
+      b.onclick = run(async () => { await copyText([r.command, r.deb_command][b.dataset.copy]); toast('Copied.'); });
     }
   });
 }

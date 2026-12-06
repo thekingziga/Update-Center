@@ -3,19 +3,23 @@
 ## Project layout
 ```
 server/          hub (Node.js ESM, no build step)
-  index.js       HTTP server, static files, WebSocket upgrade
-  api.js         REST API + validation
-  agents.js      agent connections, metrics, alerts
-  actions.js     jobs, reboot policy, approvals
-  scheduler.js   scheduled upgrades + periodic checks
+  index.js       HTTP server, static files, .deb endpoint, WebSocket upgrade
+  api.js         REST API, RPC relay, bulk actions, validation
+  agents.js      agent connections, RPCs, metrics, alerts
+  actions.js     jobs, reboot policy/windows, scheduled reboots, approvals
+  cron.js        5-field POSIX cron parser & maintenance-window helpers
+  deb.js         zero-dependency .deb package builder for the Linux agent
+  scheduler.js   scheduled upgrades, reboots, agent push-updates, checks
   discord.js     Discord bot + webhook
   notify.js      activity log + UI + Discord fan-out
   ui.js          browser WebSocket + terminal relay
   db.js auth.js  SQLite schema, sessions/passwords
 public/          web UI (vanilla JS, hash router)
-agent/           uc-agent.py (Python 3.7+, stdlib only), install.sh, Docker launcher
+agent/           uc-agent.py (Python 3.7+, stdlib only), install.sh, build-deb.sh
+scripts/         build-deb.js, release-docker.sh
 deploy/          Caddyfile
 docs/            guides
+test/            hub integration/scheduler tests (node:test) + agent unit tests (unittest)
 ```
 Read `CONTEXT.md` for design decisions and the project history.
 
@@ -23,57 +27,43 @@ Read `CONTEXT.md` for design decisions and the project history.
 ```bash
 npm install
 npm start                    # http://localhost:8080
+npm run build:deb            # builds dist/update-center-agent_<version>_all.deb
 ```
-Test agent in a Debian container (no systemd inside, so start it by hand):
+Test the native `.deb` / installer in a Debian container:
 ```bash
 docker run -d --name uc-test --add-host=host.docker.internal:host-gateway debian:12 sleep infinity
 docker exec uc-test sh -c 'apt-get update && apt-get install -y curl python3 procps'
-docker exec uc-test sh -c 'curl -fsSL http://host.docker.internal:8080/install.sh | sh -s -- --hub http://host.docker.internal:8080 --token TOKEN'
-docker exec -d uc-test python3 /opt/update-center/uc-agent.py run
-```
-Or test the Docker agent against your Docker host/VM:
-```bash
-docker build -t uc-agent:dev agent
-docker run -d --name uc-agent --privileged --pid host -e UC_HUB=http://127.0.0.1:8080 -e UC_TOKEN=TOKEN uc-agent:dev
+docker exec uc-test sh -c 'curl -fsSL http://host.docker.internal:8080/agent/update-center-agent.deb -o /tmp/a.deb && dpkg -i /tmp/a.deb'
+docker exec uc-test uc-agent enroll --hub http://host.docker.internal:8080 --token TOKEN
+docker exec -d uc-test uc-agent run
 ```
 
-## Building images
+## Building the Hub Docker image
+Only the Hub runs in Docker; Linux agents install natively (`.deb` or `install.sh`).
 ```bash
 docker build -t update-center-hub:dev .
-docker build -t update-center-agent:dev agent
 ```
-Multi-arch build and push (needs `docker buildx` and QEMU for foreign architectures):
+Multi-arch build and push to Docker Hub:
 ```bash
-docker run --privileged --rm tonistiigi/binfmt --install all   # once
-docker buildx create --use --name uc-builder                   # once
-VERSION=0.1.0
-docker buildx build --platform linux/amd64,linux/arm64,linux/arm/v7 \
-  -t thekingziga/update-center-hub:$VERSION -t thekingziga/update-center-hub:latest --push .
-docker buildx build --platform linux/amd64,linux/arm64,linux/arm/v7 \
-  -t thekingziga/update-center-agent:$VERSION -t thekingziga/update-center-agent:latest --push agent
+./scripts/release-docker.sh
 ```
 
 ## Releasing with GitHub Actions
-`.github/workflows/docker.yml` builds and pushes both images for all architectures when a tag `v*` is pushed.
-One-time setup in the GitHub repo → **Settings → Secrets and variables → Actions**:
-- `DOCKERHUB_USERNAME` — your Docker Hub username
-- `DOCKERHUB_TOKEN` — a Docker Hub access token (hub.docker.com → Account settings → Personal access tokens, *Read & Write*)
+`.github/workflows/docker.yml` builds and pushes `thekingziga/update-center-hub` for `linux/amd64`, `linux/arm64`, and `linux/arm/v7` when a `v*` tag is pushed.
 
-Then:
 ```bash
 # bump "version" in package.json and VERSION in agent/uc-agent.py
-git commit -am "Release 0.2.0"
-git tag v0.2.0
+git commit -am "Release 0.2.2"
+git tag v0.2.2
 git push && git push --tags
 ```
 
 ## Checks
-CI (`.github/workflows/ci.yml`) runs on every push: JS syntax, Python compile, shell syntax and a Docker build.
-Locally (including hub integration tests and agent unit tests):
 ```bash
-for f in server/*.js public/app.js test/*.js; do node --check "$f"; done
+for f in server/*.js public/app.js scripts/*.js test/*.js; do node --check "$f"; done
 npm test
+npm run build:deb
 python3 -m py_compile agent/uc-agent.py
 python3 -m unittest discover -s test -v
-sh -n agent/install.sh agent/docker-entrypoint.sh
+sh -n agent/install.sh agent/build-deb.sh scripts/release-docker.sh
 ```

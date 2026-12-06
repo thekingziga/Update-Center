@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build and push multi-arch Docker Hub images (linux/amd64, linux/arm64, linux/arm/v7).
+# Build and push multi-arch Hub Docker image (linux/amd64, linux/arm64, linux/arm/v7).
 # Usage: ./scripts/release-docker.sh [dockerhub-user]
 set -eu
 
@@ -9,7 +9,7 @@ cd "$ROOT"
 USER_NS="${1:-thekingziga}"
 VERSION=$(node -p "require('./package.json').version")
 
-echo "Building & pushing $USER_NS/update-center-hub:$VERSION (+ :latest) and $USER_NS/update-center-agent:$VERSION (+ :latest)…"
+echo "Building & pushing $USER_NS/update-center-hub:$VERSION (+ :latest)…"
 
 if ! docker buildx inspect uc-builder >/dev/null 2>&1; then
   docker buildx create --use --name uc-builder
@@ -22,9 +22,4 @@ docker buildx build --platform linux/amd64,linux/arm64,linux/arm/v7 \
   -t "$USER_NS/update-center-hub:latest" \
   --push .
 
-docker buildx build --platform linux/amd64,linux/arm64,linux/arm/v7 \
-  -t "$USER_NS/update-center-agent:$VERSION" \
-  -t "$USER_NS/update-center-agent:latest" \
-  --push agent
-
-echo "Published v$VERSION to Docker Hub!"
+echo "Published $USER_NS/update-center-hub:$VERSION to Docker Hub!"

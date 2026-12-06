@@ -5,6 +5,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createServer } from 'node:net';
+import { gunzipSync } from 'node:zlib';
 import WebSocket from 'ws';
 import { isValidCron, matchesCron, recentCronSlot, inTimeWindow } from '../server/cron.js';
 
@@ -193,7 +194,7 @@ test('Update Center hub end-to-end API, schedules, RPC, bulk actions, jobs, appr
     return { status: r.status, headers: r.headers, text, json };
   }
 
-  // 1. Static files & HEAD /install.sh & method check
+  // 1. Static files, HEAD /install.sh, and dynamic .deb package generation
   {
     const r = await fetch(`${base}/install.sh`, { method: 'HEAD' });
     assert.equal(r.status, 200);
@@ -202,6 +203,34 @@ test('Update Center hub end-to-end API, schedules, RPC, bulk actions, jobs, appr
 
     const badMethod = await fetch(`${base}/install.sh`, { method: 'POST' });
     assert.equal(badMethod.status, 405);
+
+    const debRes = await fetch(`${base}/agent/update-center-agent.deb`);
+    assert.equal(debRes.status, 200);
+    assert.equal(debRes.headers.get('content-type'), 'application/vnd.debian.binary-package');
+    assert.match(debRes.headers.get('content-disposition'), /update-center-agent_0\.2\.2_all\.deb/);
+    const debBuf = Buffer.from(await debRes.arrayBuffer());
+    assert.equal(debBuf.subarray(0, 8).toString('ascii'), '!<arch>\n');
+
+    // Parse ar members: debian-binary, control.tar.gz, data.tar.gz
+    const members = {};
+    let off = 8;
+    while (off < debBuf.length) {
+      const name = debBuf.subarray(off, off + 16).toString('ascii').trim();
+      const size = Number(debBuf.subarray(off + 48, off + 58).toString('ascii').trim());
+      assert.equal(debBuf.subarray(off + 58, off + 60).toString('ascii'), '`\n');
+      off += 60;
+      members[name] = debBuf.subarray(off, off + size);
+      off += size + (size % 2);
+    }
+    assert.equal(members['debian-binary'].toString('ascii'), '2.0\n');
+    const controlTar = gunzipSync(members['control.tar.gz']).toString('utf8');
+    assert.match(controlTar, /Package: update-center-agent/);
+    assert.match(controlTar, /Version: 0\.2\.2/);
+    assert.match(controlTar, /Architecture: all/);
+    const dataTar = gunzipSync(members['data.tar.gz']).toString('utf8');
+    assert.match(dataTar, /\.\/opt\/update-center\/uc-agent\.py/);
+    assert.match(dataTar, /\.\/usr\/local\/bin\/uc-agent/);
+    assert.match(dataTar, /\.\/etc\/systemd\/system\/uc-agent\.service/);
   }
 
   // 2. Initial state & setup & malformed cookie resilience
@@ -212,7 +241,7 @@ test('Update Center hub end-to-end API, schedules, RPC, bulk actions, jobs, appr
     const st = await r.json();
     assert.equal(st.setup_needed, true);
     assert.equal(st.user, null);
-    assert.equal(st.agent_version, '0.2.1');
+    assert.equal(st.agent_version, '0.2.2');
     assert.match(st.agent_sha, /^[0-9a-f]{12}$/);
     bundledSha = st.agent_sha;
 
@@ -251,6 +280,9 @@ test('Update Center hub end-to-end API, schedules, RPC, bulk actions, jobs, appr
   let host1, host2;
   {
     const t1 = await req('POST', '/api/enroll-tokens', { label: 'box1' });
+    assert.ok(t1.json.deb_url.endsWith('/agent/update-center-agent.deb'));
+    assert.ok(t1.json.deb_command.includes('uc-agent enroll'));
+    assert.equal(t1.json.docker_command, undefined);
     const e1 = await req('POST', '/api/agent/enroll', { token: t1.json.token, hostname: 'web-1' });
     assert.equal(e1.status, 200);
     assert.equal(e1.json.name, 'web-1');
@@ -328,7 +360,7 @@ test('Update Center hub end-to-end API, schedules, RPC, bulk actions, jobs, appr
   const helloEv = nextMessage(uiWs, (m) => m.type === 'host_update' && m.host.id === host1.host_id);
   agentWs.send(JSON.stringify({
     type: 'hello',
-    agent_version: '0.2.1',
+    agent_version: '0.2.2',
     agent_sha: bundledSha,
     info: { os: 'Debian 12', kernel: '6.1.0', arch: 'x86_64', pkg_manager: 'apt', init: 'systemd' },
   }));

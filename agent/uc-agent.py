@@ -18,13 +18,11 @@ import base64, codecs, fcntl, hashlib, json, os, platform, pty, pwd, queue, re, 
 import signal, socket, ssl, struct, subprocess, sys, termios, threading, time
 import urllib.error, urllib.parse, urllib.request
 
-VERSION = "0.2.1"
+VERSION = "0.2.2"
 CONFIG = os.environ.get("UC_CONFIG", "/etc/update-center/agent.json")
 METRICS_EVERY = 10
 EXEC_TIMEOUT = 3600
 UPGRADE_TIMEOUT = int(os.environ.get("UC_UPGRADE_TIMEOUT", "3600"))
-# Set by the Docker launcher: run upgrades as transient systemd units on the host so an
-# upgrade that restarts Docker itself cannot kill apt/dpkg halfway through.
 DETACH_JOBS = os.environ.get("UC_DETACH_JOBS") == "1"
 
 SAFE_PKG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.+_:~-]{0,127}$")
@@ -1296,9 +1294,6 @@ def cli_update(force=False):
     elif shutil.which("rc-service") and sh(["rc-service", "uc-agent", "status"])[0] == 0:
         sh(["rc-service", "uc-agent", "restart"])
         print("Restarted OpenRC service uc-agent.")
-    elif shutil.which("docker") and sh(["docker", "ps", "-q", "-f", "name=^uc-agent$"])[1].strip():
-        sh(["docker", "restart", "uc-agent"])
-        print("Restarted Docker container uc-agent.")
     else:
         print("Agent file updated on disk. Restart your running uc-agent process to apply.")
 

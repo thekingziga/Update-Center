@@ -157,7 +157,6 @@ All settings are environment variables (in `.env` for Compose / Node, or `-e` fo
 | `TZ` | UTC in Docker | Time zone for auto-update schedules, e.g. `Europe/Ljubljana` |
 | `DB_PATH` | `/data/hub.db` (Docker) | SQLite database file |
 | `AUTO_UPDATE_AGENTS` | `1` (enabled) | Push-update connected agents automatically when the hub's `uc-agent.py` changes (`0` disables globally) |
-| `AGENT_IMAGE` | `thekingziga/update-center-agent:latest` | Image used in the "Docker" install command |
 | `DISCORD_WEBHOOK_URL` | – | Notifications via webhook ([discord.md](discord.md)) |
 | `DISCORD_TOKEN`, `DISCORD_CHANNEL_ID`, `DISCORD_GUILD_ID`, `DISCORD_ALLOWED_USERS` | – | Discord bot ([discord.md](discord.md)) |
 | `HUB_BIND` *(Compose only)* | `8080` | Published port, e.g. `127.0.0.1:8080` |
