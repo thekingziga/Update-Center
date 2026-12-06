@@ -3,8 +3,8 @@ import {
   Client, GatewayIntentBits, REST, Routes, SlashCommandBuilder,
   ActionRowBuilder, ButtonBuilder, ButtonStyle, MessageFlags,
 } from 'discord.js';
-import { listHosts, findHostByName, now } from './db.js';
-import { publicHost } from './agents.js';
+import { listHosts, findHostByName, now, bundledAgent, isAgentOutdated } from './db.js';
+import { publicHost, isOnline } from './agents.js';
 import {
   startJob, refreshHost, requestApproval, decideApproval, pendingApprovals,
   scheduleOneTimeReboot, cancelScheduledReboot,
@@ -58,6 +58,9 @@ const commands = [
     .addStringOption(hostOpt)
     .addIntegerOption((o) => o.setName('minutes').setDescription('Minutes from now (0 to cancel)').setRequired(true).setMinValue(0).setMaxValue(10080)),
   new SlashCommandBuilder().setName('poweroff').setDescription('Power off a host (asks for confirmation)').addStringOption(hostOpt),
+  new SlashCommandBuilder().setName('update-agent').setDescription('Self-update the Update Center agent on a host or all hosts')
+    .addStringOption((o) => o.setName('host').setDescription('Host name or "all"').setRequired(true).setAutocomplete(true))
+    .addBooleanOption((o) => o.setName('force').setDescription('Re-sync even if already up to date')),
   new SlashCommandBuilder().setName('approvals').setDescription('Show pending approvals'),
 ];
 
@@ -73,6 +76,25 @@ async function onCommand(i) {
     if (!list.length) return reply('No pending approvals.');
     return reply(`Pending: ${list.length}`).then(() => Promise.all(list.map((a) => i.followUp({
       content: `❓ **${a.host_name}**: ${a.kind} — ${a.reason}`, components: approvalButtons(a) }))));
+  }
+  if (i.commandName === 'update-agent') {
+    const target = i.options.getString('host');
+    const force = !!i.options.getBoolean('force');
+    const b = bundledAgent();
+    if (target.toLowerCase() === 'all') {
+      const online = listHosts().filter((h) => isOnline(h.id));
+      const targets = force ? online : online.filter((h) => isAgentOutdated(h.info, b));
+      if (!targets.length) return reply(`All ${online.length} online host(s) are already running agent v${b.version} (\`${b.sha}\`).`);
+      let started = 0;
+      for (const h of targets) {
+        try { startJob(h.id, 'agent_update', {}, by); started++; } catch { /* busy/offline */ }
+      }
+      return reply(`⬆️ Started agent self-update to v${b.version} (\`${b.sha}\`) on ${started}/${targets.length} host(s).`);
+    }
+    const host = publicHost(findHostByName(target));
+    if (!host) return reply('Unknown host.', { flags: MessageFlags.Ephemeral });
+    const job = startJob(host.id, 'agent_update', {}, by);
+    return reply(`⬆️ Started agent self-update (job #${job.id}) on **${host.name}** → v${b.version} (\`${b.sha}\`).`);
   }
   const host = publicHost(findHostByName(i.options.getString('host')));
   if (!host) return reply('Unknown host.', { flags: MessageFlags.Ephemeral });
@@ -142,8 +164,10 @@ export async function startDiscordBot() {
     try {
       if (i.isAutocomplete()) {
         const q = String(i.options.getFocused()).toLowerCase();
-        return await i.respond(listHosts().filter((h) => h.name.toLowerCase().includes(q)).slice(0, 25)
-          .map((h) => ({ name: h.name, value: h.name })));
+        const opts = listHosts().filter((h) => h.name.toLowerCase().includes(q)).slice(0, 24)
+          .map((h) => ({ name: h.name, value: h.name }));
+        if (i.commandName === 'update-agent' && 'all'.includes(q)) opts.unshift({ name: 'all (every online host)', value: 'all' });
+        return await i.respond(opts);
       }
       if (!allowed.has(i.user.id)) {
         if (i.isRepliable()) await i.reply({ content: 'You are not allowed to manage hosts.', flags: MessageFlags.Ephemeral });

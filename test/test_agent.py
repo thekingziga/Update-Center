@@ -197,6 +197,31 @@ class TestJobsAndRpc(unittest.TestCase):
         with self.assertRaises(ValueError):
             agent.rpc_proc_kill({"pid": os.getpid(), "signal": "TERM"})
 
+    def test_agent_sha_and_download_staging(self):
+        sha = agent.agent_sha()
+        self.assertEqual(len(sha), 12)
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            fake_target = os.path.join(td, "uc-agent.py")
+            with open(fake_target, "wb") as f:
+                f.write(b'VERSION = "0.2.0"\ndef main():\n    pass\n')
+            new_payload = b'VERSION = "0.2.1"\ndef main():\n    return 1\n'
+
+            class FakeResp:
+                def __enter__(self): return self
+                def __exit__(self, *a): pass
+                def read(self): return new_payload
+
+            with mock.patch.object(agent, "__file__", fake_target), \
+                 mock.patch.object(agent.urllib.request, "urlopen", return_value=FakeResp()):
+                changed, new_ver, new_sha = agent.download_and_stage_agent("https://hub.example.com")
+                self.assertTrue(changed)
+                self.assertEqual(new_ver, "0.2.1")
+                self.assertEqual(agent.agent_sha(fake_target), new_sha)
+                # Second call with identical content reports changed=False
+                changed2, _, _ = agent.download_and_stage_agent("https://hub.example.com")
+                self.assertFalse(changed2)
+
 
 class TestWebSocketClient(unittest.TestCase):
     def test_handshake_and_ping_pong_and_text_frame(self):

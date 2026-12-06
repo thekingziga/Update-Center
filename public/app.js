@@ -4,7 +4,7 @@
 const $ = (sel, root = document) => root.querySelector(sel);
 const app = $('#app');
 const S = {
-  user: null, agentVersion: '0.2.0', hosts: new Map(), approvals: [], ws: null, view: null, detail: null,
+  user: null, agentVersion: '0.2.1', agentSha: '', hosts: new Map(), approvals: [], ws: null, view: null, detail: null,
   filterTag: '', search: '', bulkMode: false, selected: new Set(),
 };
 
@@ -17,7 +17,11 @@ const dur = (s) => { if (!s) return '?'; const d = Math.floor(s / 86400), h = Ma
 const when = (t) => t ? new Date(t).toLocaleString() : '';
 const level = (p) => p >= 90 ? 'err' : p >= 75 ? 'warn' : '';
 const maxDisk = (m) => Math.max(0, ...((m && m.disks) || []).map((d) => d.pct));
-const outdatedAgent = (h) => Boolean(h.info?.agent_version && h.info.agent_version !== S.agentVersion);
+const outdatedAgent = (h) => {
+  if (!h.info?.agent_version) return false;
+  if (h.info.agent_sha && S.agentSha) return h.info.agent_sha !== S.agentSha;
+  return h.info.agent_version !== S.agentVersion;
+};
 
 function uuid() {
   if (crypto.randomUUID) return crypto.randomUUID();
@@ -85,6 +89,12 @@ const wsSend = (m) => S.ws?.readyState === 1 && (S.ws.send(JSON.stringify(m)), t
 function onLive(m) {
   const d = S.detail;
   switch (m.type) {
+    case 'hub_info':
+      if (m.agent_version) S.agentVersion = m.agent_version;
+      if (m.agent_sha) S.agentSha = m.agent_sha;
+      if (S.view === 'hosts') renderHostGrid();
+      if (d) renderDetailParts();
+      break;
     case 'host_update':
       S.hosts.set(m.host.id, m.host);
       if (S.view === 'hosts') { renderFilterBar(); renderHostGrid(); }
@@ -172,6 +182,7 @@ async function route() {
     const st = await api('GET', '/api/state');
     S.user = st.user;
     if (st.agent_version) S.agentVersion = st.agent_version;
+    if (st.agent_sha) S.agentSha = st.agent_sha;
     if (!S.user) { $('#topbar').hidden = true; return viewAuth(st.setup_needed); }
     await startSession();
   }
@@ -646,7 +657,7 @@ function renderOverview() {
       <dt>CPU</dt><dd>${esc([i.cpu, i.cpus && `${i.cpus} cores`].filter(Boolean).join(' · '))}</dd><dt>Memory</dt><dd>${bytes(i.mem_total)}</dd>
       <dt>IPs</dt><dd class="mono">${esc((i.ips || []).join(' '))}</dd><dt>Virtualization</dt><dd>${esc(i.virt || 'none')}</dd>
       <dt>Uptime</dt><dd>${dur(m.uptime)}</dd><dt>Packages</dt><dd>${esc(i.pkg_manager || 'unsupported')}${i.init ? ` · init: ${esc(i.init)}` : ''}</dd>
-      <dt>Agent</dt><dd>v${esc(i.agent_version)} · Python ${esc(i.python)} ${h.online ? '<button class="small" id="ov-reinstall" style="margin-left:6px">Re-sync agent</button>' : ''}</dd>
+      <dt>Agent</dt><dd>v${esc(i.agent_version)}${i.agent_sha ? ` (${esc(i.agent_sha.slice(0, 7))})` : ''} · Python ${esc(i.python)} ${h.online ? '<button class="small" id="ov-reinstall" style="margin-left:6px">Re-sync agent</button>' : ''}</dd>
     </dl></div>
     <div class="card"><h2>Live</h2>
       ${meter('CPU', m.cpu_pct)}${spark(hist, 'cpu', 'var(--accent)')}
@@ -1061,6 +1072,7 @@ function renderPolicy() {
           <label class="field" style="flex:1;min-width:180px">Check updates every (hours) <input type="number" name="check_hours" min="1" max="168" value="${p.check_hours}"></label>
           <label class="field" style="flex:1;min-width:180px">Disk usage alert % (0 = off) <input type="number" name="alert_disk_pct" min="0" max="100" value="${p.alert_disk_pct}"></label>
         </div>
+        <label class="check"><input type="checkbox" name="auto_update_agent" ${p.auto_update_agent !== false ? 'checked' : ''}> Automatically update agent when a new hub update is pushed</label>
         <label class="check"><input type="checkbox" name="alert_offline" ${p.alert_offline ? 'checked' : ''}> Notify when the host goes offline</label>
         <div><button class="primary">Save policy</button></div>
       </div>
@@ -1084,6 +1096,7 @@ function renderPolicy() {
     const exclude_packages = f.exclude_packages.value.split(/[,\s]+/).map((s) => s.trim()).filter(Boolean);
     const policy = {
       auto_update: f.auto_update.checked,
+      auto_update_agent: f.auto_update_agent.checked,
       schedule_mode: f.schedule_mode.value,
       days: [...f.querySelectorAll('[name=day]:checked')].map((c) => Number(c.value)),
       time: f.time.value || '04:00',
@@ -1212,7 +1225,7 @@ function viewSettings() {
       <label class="field">New password <input type="password" name="new" autocomplete="new-password" minlength="10" required></label>
       <div><button class="primary">Change password</button></div></form>
     <div class="card stack"><h2>Signed in as ${esc(S.user.username)}</h2>
-      <p class="muted">Bundled agent version: <code>v${esc(S.agentVersion)}</code>. Connected hosts running older versions can be updated in one click from the dashboard.</p>
+      <p class="muted">Bundled agent: <code>v${esc(S.agentVersion)}</code>${S.agentSha ? ` (<code>${esc(S.agentSha.slice(0, 7))}</code>)` : ''}. Connected hosts auto-update when a new agent is pushed (unless disabled in host Policy).</p>
       <p class="muted">Discord bot, webhook and public URL are configured in the hub's <code>.env</code> file — see README.</p>
       <div><button id="logout">Sign out</button></div></div></div>`;
   $('#pw').onsubmit = run(async (e) => {

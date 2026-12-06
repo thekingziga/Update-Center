@@ -1,5 +1,5 @@
 // Domain actions: jobs (upgrade / autoremove / reboot / shutdown / exec / agent_update), reboot policy, approvals.
-import { db, now, getHost, setHostJson, jobRow } from './db.js';
+import { db, now, getHost, setHostJson, jobRow, bundledAgent, isAgentOutdated } from './db.js';
 import { sendToAgent, isOnline, publicHost } from './agents.js';
 import { broadcast } from './ui.js';
 import { notify } from './notify.js';
@@ -239,4 +239,23 @@ export function refreshHost(hostId) {
   const host = getHost(hostId);
   if (!host) return;
   setHostJson(hostId, 'state', { ...host.state, refresh_requested_at: now() });
+}
+
+/** Triggers an automatic agent self-update if enabled and the connected agent lags behind bundled uc-agent.py. */
+export function maybeAutoUpdateAgent(hostId) {
+  if (process.env.AUTO_UPDATE_AGENTS === '0') return false;
+  const host = getHost(hostId);
+  if (!host || host.policy.auto_update_agent === false || !isOnline(hostId)) return false;
+  const b = bundledAgent();
+  if (!isAgentOutdated(host.info, b)) return false;
+  if (host.state.last_agent_autoupdate_sha === b.sha && now() - (host.state.last_agent_autoupdate_at || 0) < 5 * 60_000) return false;
+  const busy = db.prepare(`SELECT 1 FROM jobs WHERE host_id = ? AND status = 'running' AND kind != 'exec'`).get(hostId);
+  if (busy) return false;
+  setHostJson(hostId, 'state', { ...host.state, last_agent_autoupdate_sha: b.sha, last_agent_autoupdate_at: now() });
+  try {
+    startJob(hostId, 'agent_update', {}, 'auto');
+    return true;
+  } catch {
+    return false;
+  }
 }

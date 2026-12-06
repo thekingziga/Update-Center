@@ -176,3 +176,27 @@ Discord `/run` (gated), agent self-update.
       actions (check, upgrade, security upgrade, clean, agent update, reboot, fleet shell command).
 - Expanded `test/hub.test.js` and `test/test_agent.py` to cover cron/window logic, tags, policies, RPCs,
   selective upgrades, hooks/excludes, validation guards, and bulk actions; updated docs.
+
+### 2026-12-06 — Session 5 (v0.2.1 — Docker & Automatic Agent Updates)
+- User asked: ensure Docker is ready, confirm agents are ready, and make agents auto-update whenever a new
+  update is pushed as well as by command.
+- Built automatic push-based + command-based agent updates & Docker enhancements (v0.2.1):
+  - **SHA-256 + version auto-update (`server/db.js`, `server/actions.js`, `server/agents.js`, `server/scheduler.js`)**:
+    - Hub tracks `bundledAgent()` (`version` + 12-char SHA-256 of `agent/uc-agent.py`, auto-reloaded on mtime
+      change). Agent reports `agent_version` + `agent_sha` in `hello`.
+    - When `policy.auto_update_agent` is enabled (default `true`, global override `AUTO_UPDATE_AGENTS=0`),
+      connected agents whose SHA/version differs from the hub automatically receive an `agent_update` job on
+      connect and on scheduler ticks (skipping busy hosts, with a 5-min per-SHA cooldown guard).
+  - **Update by command everywhere**:
+    - Web UI: dashboard `⬆ Update agents`, host `Update agent` / `Re-sync agent`, bulk `Update agent`, and
+      per-host Policy toggle.
+    - Discord bot: `/update-agent host:<name|all> [force]`.
+    - Server CLI (`/usr/local/bin/uc-agent` installed by both `install.sh` and `docker-entrypoint.sh`):
+      `sudo uc-agent update [--force]`, `uc-agent status`, `uc-agent version`.
+  - **Docker readiness**:
+    - Fixed `agent/docker-entrypoint.sh` so container restarts/reboots do not overwrite a newer auto-updated
+      `/opt/update-center/uc-agent.py` on the host with an older image copy (`UC_FORCE_SYNC=1` overrides).
+    - Added optional `--profile autoupdate` (scoped Watchtower sidecar) in `docker-compose.yml`, `build: .`
+      in `agent/docker-compose.yml`, and `scripts/release-docker.sh` for multi-arch Docker Hub publishing.
+- Verified JS syntax, Python compile, shell syntax (`install.sh`, `docker-entrypoint.sh`, `release-docker.sh`),
+  hub integration/scheduler tests, and Python unit tests; pushed to GitHub.

@@ -1,6 +1,6 @@
 // Browser WebSocket clients: live broadcasts + terminal session relay.
 import { sendToAgent, isOnline } from './agents.js';
-import { logEvent } from './db.js';
+import { logEvent, bundledAgent } from './db.js';
 
 const clients = new Set();
 const terminals = new Map(); // sid -> { ws, hostId }
@@ -12,6 +12,8 @@ export function broadcast(msg) {
 
 export function handleUiConnection(ws, user) {
   clients.add(ws);
+  const b = bundledAgent();
+  ws.send(JSON.stringify({ type: 'hub_info', agent_version: b.version, agent_sha: b.sha }));
   ws.on('message', (raw) => {
     let m;
     try { m = JSON.parse(raw); } catch { return; }

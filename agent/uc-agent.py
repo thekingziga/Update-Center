@@ -8,14 +8,17 @@ a root web terminal (pty).
 Python 3.7+, standard library only. Runs as root.
 
 Usage:
-  uc-agent.py enroll --hub https://hub.example.com --token TOKEN
-  uc-agent.py run
+  uc-agent enroll --hub https://hub.example.com --token TOKEN
+  uc-agent run
+  uc-agent update [--force]
+  uc-agent status
+  uc-agent version
 """
 import base64, codecs, fcntl, hashlib, json, os, platform, pty, pwd, queue, re, shutil
 import signal, socket, ssl, struct, subprocess, sys, termios, threading, time
 import urllib.error, urllib.parse, urllib.request
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 CONFIG = os.environ.get("UC_CONFIG", "/etc/update-center/agent.json")
 METRICS_EVERY = 10
 EXEC_TIMEOUT = 3600
@@ -31,6 +34,14 @@ SAFE_CONTAINER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 
 def log(*a):
     print(time.strftime("%Y-%m-%d %H:%M:%S"), *a, flush=True)
+
+
+def agent_sha(path=None):
+    try:
+        with open(path or os.path.abspath(__file__), "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()[:12]
+    except OSError:
+        return ""
 
 
 def valid_pkgs(pkgs):
@@ -814,18 +825,22 @@ def job_shutdown(job_id):
     LINK.send({"type": "job_done", "job_id": job_id, "exit_code": code})
 
 
-def job_agent_update(job_id):
-    cfg = load_config()
-    url = cfg["hub"].rstrip("/") + "/agent/uc-agent.py"
+def download_and_stage_agent(hub_url):
+    """Downloads /agent/uc-agent.py from hub, syntax-checks it, and atomically replaces __file__.
+    Returns (changed: bool, new_version: str, new_sha: str)."""
+    url = hub_url.rstrip("/") + "/agent/uc-agent.py"
     target = os.path.abspath(__file__)
+    cur_sha = agent_sha(target)
     tmp = target + ".new"
-    LINK.send({"type": "job_output", "job_id": job_id, "data": "Downloading %s -> %s…\n" % (url, target)})
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "uc-agent/" + VERSION})
         with urllib.request.urlopen(req, timeout=30) as r:
             data = r.read()
         if b"def main():" not in data:
             raise RuntimeError("downloaded file does not look like uc-agent.py")
+        new_sha = hashlib.sha256(data).hexdigest()[:12]
+        m = re.search(r'^VERSION\s*=\s*"([^"]+)"', data.decode(errors="replace"), re.M)
+        new_ver = m.group(1) if m else "unknown"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o700)
         with os.fdopen(fd, "wb") as f:
             f.write(data)
@@ -834,21 +849,33 @@ def job_agent_update(job_id):
             raise RuntimeError("syntax check failed: %s" % out)
         os.replace(tmp, target)
         shutil.rmtree(os.path.join(os.path.dirname(target), "__pycache__"), ignore_errors=True)
-        m = re.search(r'^VERSION\s*=\s*"([^"]+)"', data.decode(errors="replace"), re.M)
-        new_ver = m.group(1) if m else "new"
-        LINK.send({"type": "job_output", "job_id": job_id, "data": "Updated agent (%s -> %s). Restarting…\n" % (VERSION, new_ver)})
-        LINK.send({"type": "job_done", "job_id": job_id, "exit_code": 0, "result": {"version": new_ver}})
+        return (new_sha != cur_sha), new_ver, new_sha
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def job_agent_update(job_id):
+    cfg = load_config()
+    url = cfg["hub"].rstrip("/") + "/agent/uc-agent.py"
+    cur_sha = agent_sha()
+    LINK.send({"type": "job_output", "job_id": job_id, "data": "Downloading %s (current v%s %s)…\n" % (url, VERSION, cur_sha)})
+    try:
+        changed, new_ver, new_sha = download_and_stage_agent(cfg["hub"])
+        msg = "Updated agent (%s/%s -> %s/%s). Restarting…\n" % (VERSION, cur_sha, new_ver, new_sha) if changed \
+            else "Re-synced agent (v%s %s). Restarting…\n" % (new_ver, new_sha)
+        LINK.send({"type": "job_output", "job_id": job_id, "data": msg})
+        LINK.send({"type": "job_done", "job_id": job_id, "exit_code": 0, "result": {"version": new_ver, "sha": new_sha}})
         time.sleep(0.5)
         ws = LINK.ws
         if ws is not None:
             ws.close()
         os.execv(sys.executable, [sys.executable] + sys.argv)
     except Exception as e:
-        try:
-            if os.path.exists(tmp):
-                os.remove(tmp)
-        except OSError:
-            pass
         LINK.send({"type": "job_output", "job_id": job_id, "data": "Self-update failed: %s\n" % e})
         LINK.send({"type": "job_done", "job_id": job_id, "exit_code": 1})
 
@@ -1214,7 +1241,7 @@ def run():
             log("connected to", cfg["hub"])
             delay = 5
             LINK.ws = ws
-            ws.send({"type": "hello", "agent_version": VERSION, "info": system_info()})
+            ws.send({"type": "hello", "agent_version": VERSION, "agent_sha": agent_sha(), "info": system_info()})
             PKG_QUEUE.put({"type": "refresh"})
             while True:
                 msg = json.loads(ws.recv())
@@ -1253,6 +1280,48 @@ def enroll(hub, token):
     print("enrolled as '%s' (%s)" % (res["name"], res["host_id"]))
 
 
+def cli_update(force=False):
+    if os.geteuid() != 0:
+        sys.exit("error: run as root (sudo uc-agent update)")
+    cfg = load_config()
+    cur_sha = agent_sha()
+    changed, new_ver, new_sha = download_and_stage_agent(cfg["hub"])
+    if not changed and not force:
+        print("Already up to date: v%s (%s)" % (new_ver, new_sha))
+        return
+    print("Updated uc-agent: v%s (%s) -> v%s (%s)" % (VERSION, cur_sha, new_ver, new_sha))
+    if has_systemd() and sh(["systemctl", "is-active", "--quiet", "uc-agent"])[0] == 0:
+        sh(["systemctl", "restart", "uc-agent"])
+        print("Restarted systemd service uc-agent.")
+    elif shutil.which("rc-service") and sh(["rc-service", "uc-agent", "status"])[0] == 0:
+        sh(["rc-service", "uc-agent", "restart"])
+        print("Restarted OpenRC service uc-agent.")
+    elif shutil.which("docker") and sh(["docker", "ps", "-q", "-f", "name=^uc-agent$"])[1].strip():
+        sh(["docker", "restart", "uc-agent"])
+        print("Restarted Docker container uc-agent.")
+    else:
+        print("Agent file updated on disk. Restart your running uc-agent process to apply.")
+
+
+def cli_status():
+    print("uc-agent v%s (%s)" % (VERSION, agent_sha()))
+    print("script: %s" % os.path.abspath(__file__))
+    if os.path.exists(CONFIG):
+        try:
+            cfg = load_config()
+            print("config: %s (hub: %s, host_id: %s)" % (CONFIG, cfg.get("hub"), cfg.get("host_id")))
+        except PermissionError:
+            print("config: %s (run with sudo to read details)" % CONFIG)
+    else:
+        print("config: %s (not enrolled)" % CONFIG)
+    if has_systemd():
+        _, st = sh(["systemctl", "is-active", "uc-agent"], merge_stderr=True)
+        print("systemd service: %s" % (st.strip() or "inactive"))
+    elif shutil.which("rc-service"):
+        _, st = sh(["rc-service", "uc-agent", "status"], merge_stderr=True)
+        print("openrc service: %s" % (st.strip() or "stopped"))
+
+
 def main():
     args = sys.argv[1:]
     if args[:1] == ["enroll"]:
@@ -1264,6 +1333,12 @@ def main():
         if os.geteuid() != 0:
             log("WARNING: not running as root — updates, reboots and terminal will be limited")
         run()
+    elif args[:1] == ["update"]:
+        cli_update(force="--force" in args[1:])
+    elif args[:1] == ["status"]:
+        cli_status()
+    elif args[:1] in (["version"], ["--version"], ["-v"]):
+        print("%s (%s)" % (VERSION, agent_sha()))
     else:
         sys.exit(__doc__)
 

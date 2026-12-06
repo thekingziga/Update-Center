@@ -156,6 +156,7 @@ All settings are environment variables (in `.env` for Compose / Node, or `-e` fo
 | `TRUST_PROXY` | off | `1` when behind Caddy/nginx — trusts `X-Forwarded-For/Proto` |
 | `TZ` | UTC in Docker | Time zone for auto-update schedules, e.g. `Europe/Ljubljana` |
 | `DB_PATH` | `/data/hub.db` (Docker) | SQLite database file |
+| `AUTO_UPDATE_AGENTS` | `1` (enabled) | Push-update connected agents automatically when the hub's `uc-agent.py` changes (`0` disables globally) |
 | `AGENT_IMAGE` | `thekingziga/update-center-agent:latest` | Image used in the "Docker" install command |
 | `DISCORD_WEBHOOK_URL` | – | Notifications via webhook ([discord.md](discord.md)) |
 | `DISCORD_TOKEN`, `DISCORD_CHANNEL_ID`, `DISCORD_GUILD_ID`, `DISCORD_ALLOWED_USERS` | – | Discord bot ([discord.md](discord.md)) |
@@ -173,6 +174,9 @@ docker compose pull
 docker compose up -d
 docker image prune -f
 ```
+- **Build from local git clone:** `git pull && docker compose up -d --build`
+- **Automatic hub container updates:** run `docker compose --profile autoupdate up -d` (starts a scoped Watchtower sidecar that checks for new `update-center-hub` images every 5 minutes).
+- **Automatic agent updates:** as soon as the hub restarts with a newer `agent/uc-agent.py`, every connected Linux agent automatically downloads, verifies, and restarts with the new version (unless turned off in that host's Policy).
 Node install: `cd /opt/update-center-hub/app && sudo -u updatecenter git pull && sudo -u updatecenter npm ci --omit=dev && sudo systemctl restart update-center`.
 
 Agents keep running during a hub update and reconnect automatically.

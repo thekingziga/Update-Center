@@ -3,7 +3,7 @@ import { timingSafeEqual, randomUUID } from 'node:crypto';
 import { db, now, getHost, setHostJson } from './db.js';
 import { sha256 } from './auth.js';
 import { broadcast, toTerminal, endHostTerminals } from './ui.js';
-import { finishJob, appendJobOutput, failRunningJobs } from './actions.js';
+import { finishJob, appendJobOutput, failRunningJobs, maybeAutoUpdateAgent } from './actions.js';
 import { notify } from './notify.js';
 
 const agents = new Map();      // hostId -> ws
@@ -122,7 +122,7 @@ function onRpcRes(hostId, m) {
 function onHello(id, m) {
   const host = getHost(id);
   if (!host) return;
-  setHostJson(id, 'info', { ...(m.info || {}), agent_version: m.agent_version });
+  setHostJson(id, 'info', { ...(m.info || {}), agent_version: m.agent_version, agent_sha: m.agent_sha || null });
   const state = { ...host.state };
   clearTimeout(offlineTimers.get(id));
   offlineTimers.delete(id);
@@ -137,8 +137,8 @@ function onHello(id, m) {
   delete state.offline_alerted;
   setHostJson(id, 'state', state);
   failRunningJobs(id, 'agent restarted');
-  // Agent refreshes its update list on connect; hub only asks again when stale (scheduler).
   broadcast({ type: 'host_update', host: publicHost(getHost(id)) });
+  setTimeout(() => { try { maybeAutoUpdateAgent(id); } catch { /* ignore */ } }, 1500).unref();
 }
 
 function onMetrics(id, metrics) {

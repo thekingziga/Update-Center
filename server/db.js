@@ -1,6 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
-import { mkdirSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { createHash } from 'node:crypto';
+import { mkdirSync, readFileSync, statSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
 
 const file = process.env.DB_PATH || 'data/hub.db';
 mkdirSync(dirname(file), { recursive: true });
@@ -39,6 +40,7 @@ export const now = () => Date.now();
 
 export const DEFAULT_POLICY = {
   auto_update: false,            // run upgrades on schedule
+  auto_update_agent: true,       // automatically self-update agent when hub's uc-agent.py changes
   schedule_mode: 'simple',       // 'simple' (days + time) | 'cron'
   days: [0, 1, 2, 3, 4, 5, 6],   // 0 = Sunday
   time: '04:00',                 // hub local time
@@ -104,4 +106,26 @@ export function logEvent(hostId, level, message) {
 
 export function closeDb() {
   try { db.close(); } catch { /* already closed */ }
+}
+
+const AGENT_FILE = resolve(import.meta.dirname, '..', 'agent', 'uc-agent.py');
+let cachedBundle = { mtimeMs: -1, version: '0.2.1', sha: '' };
+
+export function bundledAgent() {
+  try {
+    const st = statSync(AGENT_FILE);
+    if (st.mtimeMs !== cachedBundle.mtimeMs) {
+      const buf = readFileSync(AGENT_FILE);
+      const version = /^VERSION\s*=\s*"([^"]+)"/m.exec(buf.toString('utf8'))?.[1] || '0.2.1';
+      const sha = createHash('sha256').update(buf).digest('hex').slice(0, 12);
+      cachedBundle = { mtimeMs: st.mtimeMs, version, sha };
+    }
+  } catch { /* keep last known */ }
+  return cachedBundle;
+}
+
+export function isAgentOutdated(info = {}, bundle = bundledAgent()) {
+  if (!info || !info.agent_version) return false;
+  if (info.agent_sha && bundle.sha) return info.agent_sha !== bundle.sha;
+  return info.agent_version !== bundle.version;
 }

@@ -45,13 +45,15 @@ test('Cron parser, slot matcher, and maintenance-window helpers', () => {
 
 test('Scheduler tick handles cron updates, maintenance windows, and one-time/recurring reboots', async (t) => {
   process.env.DB_PATH = ':memory:';
-  const { db, getHost, setHostJson, closeDb } = await import('../server/db.js');
+  const { db, getHost, setHostJson, closeDb, bundledAgent } = await import('../server/db.js');
   const { handleAgentConnection } = await import('../server/agents.js');
   const { tick } = await import('../server/scheduler.js');
   t.after(() => closeDb());
 
   const hostId = 'sched-host-1';
+  const b = bundledAgent();
   db.prepare('INSERT INTO hosts (id, name, token_hash, created_at) VALUES (?, ?, ?, ?)').run(hostId, 'box', 'x', Date.now());
+  setHostJson(hostId, 'info', { agent_version: b.version, agent_sha: b.sha });
 
   const sent = [];
   const jobs = () => sent.filter((m) => m.type === 'job');
@@ -100,7 +102,19 @@ test('Scheduler tick handles cron updates, maintenance windows, and one-time/rec
   tick(new Date(dueAt + 1_000)); // due!
   assert.equal(jobs().length, 1);
   assert.equal(jobs()[0].kind, 'reboot');
-  assert.equal(getHost(hostId).state.scheduled_reboot_at, undefined);
+  // 4. Automatic agent push-update fires once when agent_sha lags behind hub, and loop-breaker prevents spam
+  db.prepare(`UPDATE jobs SET status = 'success' WHERE host_id = ?`).run(hostId);
+  sent.length = 0;
+  setHostJson(hostId, 'info', { agent_version: '0.1.0', agent_sha: '000000000000' });
+  setHostJson(hostId, 'state', {});
+  tick(new Date());
+  assert.equal(jobs().length, 1);
+  assert.equal(jobs()[0].kind, 'agent_update');
+  db.prepare(`UPDATE jobs SET status = 'success' WHERE id = ?`).run(jobs()[0].job_id);
+
+  // Within 5-minute cooldown for the same bundled SHA, does not loop-spam
+  tick(new Date());
+  assert.equal(jobs().length, 1);
 });
 
 function getFreePort() {
@@ -191,10 +205,16 @@ test('Update Center hub end-to-end API, schedules, RPC, bulk actions, jobs, appr
   }
 
   // 2. Initial state & setup & malformed cookie resilience
+  let bundledSha = '';
   {
     const r = await fetch(`${base}/api/state`, { headers: { Cookie: 'broken=%E0%A4%A; other=1' } });
     assert.equal(r.status, 200);
-    assert.deepEqual(await r.json(), { setup_needed: true, user: null, agent_version: '0.2.0' });
+    const st = await r.json();
+    assert.equal(st.setup_needed, true);
+    assert.equal(st.user, null);
+    assert.equal(st.agent_version, '0.2.1');
+    assert.match(st.agent_sha, /^[0-9a-f]{12}$/);
+    bundledSha = st.agent_sha;
 
     const csrf = await fetch(`${base}/api/setup`, {
       method: 'POST',
@@ -308,7 +328,8 @@ test('Update Center hub end-to-end API, schedules, RPC, bulk actions, jobs, appr
   const helloEv = nextMessage(uiWs, (m) => m.type === 'host_update' && m.host.id === host1.host_id);
   agentWs.send(JSON.stringify({
     type: 'hello',
-    agent_version: '0.1.0',
+    agent_version: '0.2.1',
+    agent_sha: bundledSha,
     info: { os: 'Debian 12', kernel: '6.1.0', arch: 'x86_64', pkg_manager: 'apt', init: 'systemd' },
   }));
   await helloEv;

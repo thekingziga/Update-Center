@@ -1,8 +1,6 @@
 // REST API. All /api routes except setup/login/agent-enroll require a session.
 import { randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { db, now, getHost, listHosts, setHostJson, jobRow, logEvent, DEFAULT_POLICY } from './db.js';
+import { db, now, getHost, listHosts, setHostJson, jobRow, logEvent, DEFAULT_POLICY, bundledAgent } from './db.js';
 import * as auth from './auth.js';
 import { publicHost, metricsHistory, disconnectAgent, rpcAgent } from './agents.js';
 import {
@@ -11,9 +9,6 @@ import {
 } from './actions.js';
 import { broadcast } from './ui.js';
 import { isValidCron } from './cron.js';
-
-const AGENT_SRC = readFileSync(resolve(import.meta.dirname, '..', 'agent', 'uc-agent.py'), 'utf8');
-export const BUNDLED_AGENT_VERSION = /^VERSION\s*=\s*"([^"]+)"/m.exec(AGENT_SRC)?.[1] || '0.2.0';
 
 export class HttpError extends Error {
   constructor(status, message) { super(message); this.status = status; }
@@ -41,6 +36,7 @@ function validatePolicy(input, current) {
     if (!(k in DEFAULT_POLICY)) bad(`unknown policy field ${k}`);
     const ok = {
       auto_update: typeof v === 'boolean',
+      auto_update_agent: typeof v === 'boolean',
       schedule_mode: ['simple', 'cron'].includes(v),
       days: isDays(v),
       time: isHHMM(v),
@@ -86,11 +82,10 @@ const route = (method, path, handler, { public: isPublic = false } = {}) => {
 const hostOr404 = (id) => getHost(id) || (() => { throw new HttpError(404, 'host not found'); })();
 
 // --- session ---------------------------------------------------------------
-route('GET', '/api/state', ({ user }) => ({
-  setup_needed: !auth.hasUsers(),
-  user,
-  agent_version: BUNDLED_AGENT_VERSION,
-}), { public: true });
+route('GET', '/api/state', ({ user }) => {
+  const b = bundledAgent();
+  return { setup_needed: !auth.hasUsers(), user, agent_version: b.version, agent_sha: b.sha };
+}, { public: true });
 
 route('POST', '/api/setup', ({ body, req, res }) => {
   if (auth.hasUsers()) throw new HttpError(403, 'already set up');

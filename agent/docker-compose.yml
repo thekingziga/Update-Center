@@ -4,10 +4,13 @@
 services:
   agent:
     image: thekingziga/update-center-agent:${UC_VERSION:-latest}
+    build: .
     container_name: uc-agent
     restart: unless-stopped
     privileged: true   # required: the agent manages the host (updates, reboot, terminal)
     pid: host          # required: lets the launcher enter the host's namespaces
+    labels:
+      com.centurylinklabs.watchtower.enable: "true"
     environment:
       UC_HUB: ${UC_HUB:-}
       UC_TOKEN: ${UC_TOKEN:-}

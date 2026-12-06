@@ -27,9 +27,9 @@ web page — and from Discord:
 - 🔁 **Reboots & power** — immediate reboot, one-time scheduled reboot, recurring scheduled reboots, maintenance windows (`03:00–05:00`), poweroff, and notifications when the server is back.
 - ⏰ **Rich policies per host** — visual day/time picker or custom 5-field cron, security-only, autoremove, excluded packages, pre/post-update hooks, and reboot behavior (**ask me first**, **maintenance window**, **auto**, or **never**).
 - ✅ **Approvals** — "ask me first" sends you a Discord message with **Approve / Deny** buttons (and a banner in the web UI).
-- ⚙️ **Linux & Docker controls** — manage systemd/OpenRC services (start/stop/restart/enable + `journalctl` logs), Docker containers (start/stop/restart/pull/remove/prune + logs), processes (sort by CPU/RAM + kill), and one-click agent self-update.
+- ⚙️ **Linux & Docker controls** — manage systemd/OpenRC services (start/stop/restart/enable + `journalctl` logs), Docker containers (start/stop/restart/pull/remove/prune + logs), processes (sort by CPU/RAM + kill), and automatic or one-click agent self-updates.
 - 🔔 **Alerts** — host offline / back online, disk almost full, new updates, failed upgrades, failed systemd units.
-- 🤖 **Discord bot** — `/hosts`, `/status`, `/check`, `/update`, `/reboot`, `/schedule-reboot`, `/poweroff`, `/approvals`.
+- 🤖 **Discord bot** — `/hosts`, `/status`, `/check`, `/update`, `/reboot`, `/schedule-reboot`, `/poweroff`, `/update-agent`, `/approvals`.
 - 🐧 **Any distro & init** — apt (Debian, Ubuntu, Raspberry Pi OS), dnf/yum, pacman, zypper, apk; systemd, OpenRC, or cron.
 - 🔒 **No open ports on your servers** — agents connect *out* to the hub; works behind NAT/home routers.
 
@@ -58,7 +58,7 @@ web page — and from Discord:
 ```bash
 git clone https://github.com/thekingziga/update-center.git && cd update-center
 cp .env.example .env          # set PUBLIC_URL and TZ
-docker compose up -d          # or: docker compose --profile https up -d  (automatic HTTPS)
+docker compose up -d --build  # add --profile https (Caddy) and/or --profile autoupdate (Watchtower)
 ```
 Open `http://<hub-ip>:8080` and create your admin account.
 

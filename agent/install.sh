@@ -18,6 +18,7 @@ while [ $# -gt 0 ]; do
 done
 
 DIR=/opt/update-center
+BIN=/usr/local/bin/uc-agent
 CONF=/etc/update-center/agent.json
 UNIT=/etc/systemd/system/uc-agent.service
 OPENRC=/etc/init.d/uc-agent
@@ -29,7 +30,7 @@ if [ -n "$UNINSTALL" ]; then
   systemctl disable --now uc-agent 2>/dev/null || true
   rc-service uc-agent stop 2>/dev/null || true
   rc-update del uc-agent default 2>/dev/null || true
-  rm -f "$CRONFILE" "$UNIT" "$OPENRC"
+  rm -f "$CRONFILE" "$UNIT" "$OPENRC" "$BIN"
   pkill -f "$DIR/uc-agent.py run" 2>/dev/null || true
   rm -rf "$DIR" /etc/update-center
   systemctl daemon-reload 2>/dev/null || true
@@ -58,6 +59,12 @@ fetch "$HUB/agent/uc-agent.py" "$DIR/uc-agent.py.new"
 mv "$DIR/uc-agent.py.new" "$DIR/uc-agent.py"
 chmod 700 "$DIR/uc-agent.py"
 rm -rf "$DIR/__pycache__"
+mkdir -p /usr/local/bin
+cat > "$BIN" <<EOF
+#!/bin/sh
+exec "$PY" "$DIR/uc-agent.py" "\$@"
+EOF
+chmod 755 "$BIN"
 
 if [ ! -f "$CONF" ]; then
   [ -n "$TOKEN" ] || die "--token is required for the first install"

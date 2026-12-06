@@ -1,5 +1,7 @@
 # Update Center hub.  Quick start:  cp .env.example .env && docker compose up -d
+# Build from local source:          docker compose up -d --build
 # With automatic HTTPS (Caddy):     set DOMAIN in .env, then  docker compose --profile https up -d
+# Auto-pull new hub releases:       docker compose --profile autoupdate up -d
 # Full guide: docs/hub.md
 services:
   hub:
@@ -7,6 +9,8 @@ services:
     build: .
     container_name: update-center
     restart: unless-stopped
+    labels:
+      com.centurylinklabs.watchtower.enable: "true"
     env_file:
       - path: .env
         required: false
@@ -32,6 +36,15 @@ services:
       - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy-data:/data
       - caddy-config:/config
+
+  watchtower:
+    image: ${WATCHTOWER_IMAGE:-nickfedor/watchtower:latest}
+    profiles: [autoupdate]
+    container_name: update-center-updater
+    restart: unless-stopped
+    command: --label-enable --cleanup --interval ${WATCHTOWER_POLL:-300}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
 
 volumes:
   hub-data:

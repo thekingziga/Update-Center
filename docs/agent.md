@@ -88,8 +88,11 @@ A healthy log contains `connected to https://hub.example.com`.
 
 ## Updating the agent
 
-- **From the web UI (easiest):** click **⬆ Update agents** on the dashboard (or **Update agent** / **Re-sync agent** on a host page). The agent downloads `/agent/uc-agent.py` from the hub, verifies syntax with `py_compile`, replaces itself atomically, and restarts in-place.
-- **Option A (CLI):** re-run the installer **without** `--token` (keeps the enrollment):
+- **Automatic (default):** whenever the hub is updated with a newer `agent/uc-agent.py` (checked by SHA-256 + version), connected agents automatically download, `py_compile`-verify, atomically replace themselves, and restart in-place (`os.execv`). You can toggle this per host in **Policy → Automatically update agent**.
+- **By command (Web UI):** click **⬆ Update agents** on the dashboard, **Update agent** / **Re-sync agent** on a host page, or select hosts in **Bulk actions → Update agent**.
+- **By command (Discord):** `/update-agent host:all` or `/update-agent host:<name>`.
+- **By command (Linux CLI):** run `sudo uc-agent update` (or `uc-agent status` / `uc-agent version`) directly on the server.
+- **Option A (installer):** re-run the installer **without** `--token` (keeps the enrollment):
   ```bash
   curl -fsSL https://hub.example.com/install.sh | sudo sh -s -- --hub https://hub.example.com
   ```

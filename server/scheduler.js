@@ -1,7 +1,7 @@
 // Policy scheduler: auto-updates, scheduled/one-time/window reboots, update checks, and DB cleanup.
 import { db, listHosts, getHost, setHostJson, now } from './db.js';
 import { isOnline, publicHost } from './agents.js';
-import { startJob, refreshHost } from './actions.js';
+import { startJob, refreshHost, maybeAutoUpdateAgent } from './actions.js';
 import { notify } from './notify.js';
 import { broadcast } from './ui.js';
 import { recentCronSlot, hhmmToMinutes, inTimeWindow } from './cron.js';
@@ -97,7 +97,10 @@ export function tick(d = new Date()) {
       }
     }
 
-    // 5. Periodic update-list check
+    // 5. Auto-update agent if hub's bundled uc-agent.py changed on disk
+    if (isOnline(host.id) && maybeAutoUpdateAgent(host.id)) continue;
+
+    // 6. Periodic update-list check
     const checked = host.inventory.checked_at || 0;
     const asked = state.refresh_requested_at || 0;
     if (isOnline(host.id) && t - checked > p.check_hours * 3600e3 && t - asked > 15 * 60e3) {

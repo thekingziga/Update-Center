@@ -1,6 +1,6 @@
 {
   "name": "update-center",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "description": "Self-hosted Linux fleet manager: web terminal, updates, reboots, policies, Discord bot",
   "type": "module",
