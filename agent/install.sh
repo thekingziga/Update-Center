@@ -5,11 +5,13 @@
 # Uninstall: sh install.sh --uninstall
 set -eu
 
+die() { echo "error: $*" >&2; exit 1; }
+
 HUB="" TOKEN="" UNINSTALL=""
 while [ $# -gt 0 ]; do
   case "$1" in
-    --hub) HUB="$2"; shift 2 ;;
-    --token) TOKEN="$2"; shift 2 ;;
+    --hub) [ $# -ge 2 ] || die "--hub requires a value"; HUB="$2"; shift 2 ;;
+    --token) [ $# -ge 2 ] || die "--token requires a value"; TOKEN="$2"; shift 2 ;;
     --uninstall) UNINSTALL=1; shift ;;
     *) echo "unknown option: $1" >&2; exit 1 ;;
   esac
@@ -19,7 +21,6 @@ DIR=/opt/update-center
 CONF=/etc/update-center/agent.json
 UNIT=/etc/systemd/system/uc-agent.service
 
-die() { echo "error: $*" >&2; exit 1; }
 [ "$(id -u)" = 0 ] || die "run as root (sudo)"
 
 if [ -n "$UNINSTALL" ]; then
@@ -34,7 +35,7 @@ HUB="${HUB%/}"
 
 if ! command -v python3 >/dev/null 2>&1; then
   echo "Installing python3…"
-  if command -v apt-get >/dev/null; then apt-get update -q && apt-get install -y -q python3
+  if command -v apt-get >/dev/null; then DEBIAN_FRONTEND=noninteractive apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -y -q python3
   elif command -v dnf >/dev/null; then dnf install -y python3
   elif command -v yum >/dev/null; then yum install -y python3
   elif command -v pacman >/dev/null; then pacman -Sy --noconfirm python

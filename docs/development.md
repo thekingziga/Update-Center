@@ -69,9 +69,11 @@ git push && git push --tags
 
 ## Checks
 CI (`.github/workflows/ci.yml`) runs on every push: JS syntax, Python compile, shell syntax and a Docker build.
-Locally:
+Locally (including hub integration tests and agent unit tests):
 ```bash
-for f in server/*.js public/app.js; do node --check "$f"; done
+for f in server/*.js public/app.js test/*.js; do node --check "$f"; done
+npm test
 python3 -m py_compile agent/uc-agent.py
+python3 -m unittest discover -s test -v
 sh -n agent/install.sh agent/docker-entrypoint.sh
 ```

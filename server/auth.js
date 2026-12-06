@@ -13,9 +13,13 @@ export function hashPassword(pw) {
 }
 
 export function verifyPassword(pw, stored) {
-  const [, salt, hash] = stored.split('$');
+  if (typeof stored !== 'string') return false;
+  const parts = stored.split('$');
+  if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
+  const [, salt, hash] = parts;
+  const expected = Buffer.from(hash, 'hex');
   const actual = scryptSync(pw, Buffer.from(salt, 'hex'), 64);
-  return timingSafeEqual(actual, Buffer.from(hash, 'hex'));
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
 }
 
 export const hasUsers = () => db.prepare('SELECT COUNT(*) n FROM users').get().n > 0;
@@ -36,9 +40,13 @@ export function destroySession(token) {
   if (token) db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(sha256(token));
 }
 
+function safeDecode(v) {
+  try { return decodeURIComponent(v); } catch { return v; }
+}
+
 export function parseCookies(header = '') {
   return Object.fromEntries(header.split(';').map((p) => p.trim().split('=')).filter((p) => p[0])
-    .map(([k, ...v]) => [k, decodeURIComponent(v.join('='))]));
+    .map(([k, ...v]) => [k, safeDecode(v.join('='))]));
 }
 
 /** Returns {id, username} for a valid session cookie, else null. */
@@ -59,11 +67,16 @@ export function sessionCookie(token, secure) {
 const failures = new Map();
 export function loginAllowed(ip) {
   const f = failures.get(ip);
-  return !f || f.until < now() || f.count < 10;
+  if (f && f.until < now()) { failures.delete(ip); return true; }
+  return !f || f.count < 10;
 }
 export function loginFailed(ip) {
+  const t = now();
+  if (failures.size > 1000) {
+    for (const [k, v] of failures) if (v.until < t) failures.delete(k);
+  }
   const f = failures.get(ip);
-  if (!f || f.until < now()) failures.set(ip, { count: 1, until: now() + 15 * 60 * 1000 });
+  if (!f || f.until < t) failures.set(ip, { count: 1, until: t + 15 * 60 * 1000 });
   else f.count++;
 }
 export const loginSucceeded = (ip) => failures.delete(ip);

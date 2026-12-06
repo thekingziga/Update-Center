@@ -8,4 +8,5 @@ data
 docs
 deploy
 scripts
+test
 *.md

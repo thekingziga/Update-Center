@@ -17,6 +17,7 @@ VERSION = "0.1.0"
 CONFIG = os.environ.get("UC_CONFIG", "/etc/update-center/agent.json")
 METRICS_EVERY = 10
 EXEC_TIMEOUT = 3600
+UPGRADE_TIMEOUT = int(os.environ.get("UC_UPGRADE_TIMEOUT", "3600"))
 # Set by the Docker launcher: run upgrades as transient systemd units on the host so an
 # upgrade that restarts Docker itself cannot kill apt/dpkg halfway through.
 DETACH_JOBS = os.environ.get("UC_DETACH_JOBS") == "1"
@@ -35,30 +36,45 @@ class WebSocket:
         u = urllib.parse.urlsplit(url)
         port = u.port or (443 if u.scheme == "wss" else 80)
         sock = socket.create_connection((u.hostname, port), timeout=30)
-        if u.scheme == "wss":
-            sock = ssl.create_default_context().wrap_socket(sock, server_hostname=u.hostname)
-        key = base64.b64encode(os.urandom(16)).decode()
-        host = u.hostname + ("" if u.port is None else ":%d" % u.port)
-        lines = ["GET %s HTTP/1.1" % (u.path or "/"), "Host: " + host, "Upgrade: websocket",
-                 "Connection: Upgrade", "Sec-WebSocket-Key: " + key, "Sec-WebSocket-Version: 13"]
-        lines += ["%s: %s" % kv for kv in headers.items()]
-        sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode())
-        buf = b""
-        while b"\r\n\r\n" not in buf:
-            chunk = sock.recv(4096)
-            if not chunk or len(buf) > 65536:
-                raise ConnectionError("handshake failed")
-            buf += chunk
-        head, self.buf = buf.split(b"\r\n\r\n", 1)
-        status = head.split(b"\r\n")[0].decode(errors="replace")
-        if " 101 " not in status + " ":
-            raise PermissionError(status) if " 401 " in status else ConnectionError(status)
-        expected = base64.b64encode(hashlib.sha1((key + self.GUID).encode()).digest()).decode()
-        if ("sec-websocket-accept: " + expected.lower()).encode() not in head.lower():
-            raise ConnectionError("bad Sec-WebSocket-Accept")
-        sock.settimeout(120)  # hub pings every 30s; silence means a dead link
-        self.sock = sock
-        self.lock = threading.Lock()
+        try:
+            if u.scheme == "wss":
+                sock = ssl.create_default_context().wrap_socket(sock, server_hostname=u.hostname)
+            key = base64.b64encode(os.urandom(16)).decode()
+            h = ("[%s]" % u.hostname) if ":" in u.hostname else u.hostname
+            host = h + ("" if u.port is None else ":%d" % u.port)
+            path = (u.path or "/") + (("?" + u.query) if u.query else "")
+            lines = ["GET %s HTTP/1.1" % path, "Host: " + host, "Upgrade: websocket",
+                     "Connection: Upgrade", "Sec-WebSocket-Key: " + key, "Sec-WebSocket-Version: 13"]
+            lines += ["%s: %s" % kv for kv in headers.items()]
+            sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode())
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                chunk = sock.recv(4096)
+                if not chunk or len(buf) > 65536:
+                    raise ConnectionError("handshake failed")
+                buf += chunk
+            head, self.buf = buf.split(b"\r\n\r\n", 1)
+            head_lines = head.decode(errors="replace").split("\r\n")
+            status = head_lines[0]
+            if " 101 " not in status + " ":
+                raise PermissionError(status) if " 401 " in status + " " else ConnectionError(status)
+            resp_headers = {}
+            for line in head_lines[1:]:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    resp_headers[k.strip().lower()] = v.strip()
+            expected = base64.b64encode(hashlib.sha1((key + self.GUID).encode()).digest()).decode()
+            if resp_headers.get("sec-websocket-accept") != expected:
+                raise ConnectionError("bad Sec-WebSocket-Accept")
+            sock.settimeout(120)  # hub pings every 30s; silence means a dead link
+            self.sock = sock
+            self.lock = threading.Lock()
+        except Exception:
+            try:
+                sock.close()
+            except OSError:
+                pass
+            raise
 
     def _read(self, n):
         while len(self.buf) < n:
@@ -170,9 +186,13 @@ def stream(cmd, job_id, timeout=None, detach=False):
     except OSError as e:
         LINK.send({"type": "job_output", "job_id": job_id, "data": "error: %s\n" % e})
         return 127
+    timed_out = [False]
     timer = None
     if timeout:
-        timer = threading.Timer(timeout, kill_group, (p.pid,))
+        def _on_timeout():
+            timed_out[0] = True
+            kill_group(p.pid)
+        timer = threading.Timer(timeout, _on_timeout)
         timer.start()
     dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
     while True:
@@ -180,9 +200,14 @@ def stream(cmd, job_id, timeout=None, detach=False):
         if not chunk:
             break
         LINK.send({"type": "job_output", "job_id": job_id, "data": dec.decode(chunk)})
+    tail = dec.decode(b"", final=True)
+    if tail:
+        LINK.send({"type": "job_output", "job_id": job_id, "data": tail})
     code = p.wait()
     if timer:
         timer.cancel()
+    if timed_out[0]:
+        LINK.send({"type": "job_output", "job_id": job_id, "data": "\n[command timed out after %ds]\n" % timeout})
     return code
 
 
@@ -344,10 +369,21 @@ PM = detect_pm()
 def os_release():
     d = {}
     for line in read("/etc/os-release").splitlines():
-        if "=" in line:
-            k, v = line.split("=", 1)
-            d[k] = v.strip('"')
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        d[k.strip()] = v.strip().strip("\"'")
     return d
+
+
+def os_pretty_name(rel=None):
+    rel = os_release() if rel is None else rel
+    if rel.get("PRETTY_NAME"):
+        return rel["PRETTY_NAME"]
+    if rel.get("NAME"):
+        return ("%s %s" % (rel["NAME"], rel["VERSION_ID"])).strip() if rel.get("VERSION_ID") else rel["NAME"]
+    return platform.system()
 
 
 def system_info():
@@ -356,7 +392,7 @@ def system_info():
     mem = re.search(r"MemTotal:\s+(\d+)", read("/proc/meminfo"))
     return {
         "hostname": socket.gethostname(),
-        "os": os_release().get("PRETTY_NAME", platform.system()),
+        "os": os_pretty_name(),
         "kernel": platform.release(),
         "arch": platform.machine(),
         "cpu": m.group(1).strip() if m else "",
@@ -377,7 +413,10 @@ class Metrics:
         self.prev_net = None
 
     def cpu(self):
-        f = [int(x) for x in read("/proc/stat").split("\n", 1)[0].split()[1:]]
+        line = read("/proc/stat").split("\n", 1)[0].split()
+        if len(line) < 5:
+            return None
+        f = [int(x) for x in line[1:]]
         idle, total = f[3] + (f[4] if len(f) > 4 else 0), sum(f)
         pct = None
         if self.prev_cpu and total > self.prev_cpu[1]:
@@ -388,16 +427,21 @@ class Metrics:
     def net(self):
         rx = tx = 0
         for line in read("/proc/net/dev").splitlines()[2:]:
+            if ":" not in line:
+                continue
             name, data = line.split(":", 1)
             if name.strip() == "lo":
                 continue
             f = data.split()
-            rx, tx = rx + int(f[0]), tx + int(f[8])
-        t = time.time()
+            if len(f) >= 9:
+                rx, tx = rx + int(f[0]), tx + int(f[8])
+        t = time.monotonic()
         rate = None
         if self.prev_net:
             dt = t - self.prev_net[0]
-            rate = {"rx": int((rx - self.prev_net[1]) / dt), "tx": int((tx - self.prev_net[2]) / dt)}
+            if dt > 0:
+                rate = {"rx": max(0, int((rx - self.prev_net[1]) / dt)),
+                        "tx": max(0, int((tx - self.prev_net[2]) / dt))}
         self.prev_net = (t, rx, tx)
         return rate
 
@@ -409,8 +453,9 @@ class Metrics:
             if len(f) < 3 or f[2] not in cls.REAL_FS or f[0] in seen:
                 continue
             seen.add(f[0])
+            mount = f[1].replace("\\040", " ")
             try:
-                s = os.statvfs(f[1])
+                s = os.statvfs(mount)
             except OSError:
                 continue
             total = s.f_blocks * s.f_frsize
@@ -418,7 +463,7 @@ class Metrics:
                 continue
             used = total - s.f_bfree * s.f_frsize
             avail = s.f_bavail * s.f_frsize
-            out.append({"mount": f[1], "fs": f[2], "total": total, "used": used,
+            out.append({"mount": mount, "fs": f[2], "total": total, "used": used,
                         "pct": round(100 * used / (used + avail)) if used + avail else 0})
         return out
 
@@ -429,7 +474,10 @@ class Metrics:
         for line in out.splitlines()[:6]:
             f = line.split(None, 3)
             if len(f) == 4:
-                procs.append({"pid": int(f[0]), "cpu": float(f[1]), "mem": float(f[2]), "cmd": f[3]})
+                try:
+                    procs.append({"pid": int(f[0]), "cpu": float(f[1]), "mem": float(f[2]), "cmd": f[3]})
+                except ValueError:
+                    continue
         return procs
 
     def collect(self):
@@ -471,13 +519,21 @@ def inventory():
         inv["updates"] = PM.list_updates()
         inv["reboot_required"] = PM.reboot_required()
         if inv["reboot_required"]:
-            inv["reboot_pkgs"] = read("/var/run/reboot-required.pkgs").split()
+            pkgs = read("/var/run/reboot-required.pkgs") or read("/run/reboot-required.pkgs")
+            inv["reboot_pkgs"] = pkgs.split()
     if shutil.which("systemctl"):
         inv["failed_units"] = [l.split()[0] for l in sh(["systemctl", "--failed", "--no-legend", "--plain"])[1].splitlines() if l.strip()]
     if shutil.which("docker"):
         code, out = sh(["docker", "ps", "-a", "--format", "{{json .}}"], timeout=20)
         if code == 0:
-            cs = [json.loads(l) for l in out.splitlines() if l.strip()]
+            cs = []
+            for l in out.splitlines():
+                if not l.strip():
+                    continue
+                try:
+                    cs.append(json.loads(l))
+                except ValueError:
+                    continue
             inv["containers"] = [{"name": c.get("Names"), "image": c.get("Image"), "state": c.get("State"),
                                   "status": c.get("Status")} for c in cs]
     return inv
@@ -510,18 +566,21 @@ def job_upgrade(job_id, params):
     cmds = PM.upgrade_cmds(bool(params.get("security_only")))
     code = 0
     if PM.refresh_cmd():
-        code = stream(PM.refresh_cmd(), job_id, detach=True)
-    count = len(PM.list_updates()) if code == 0 else 0
+        code = stream(PM.refresh_cmd(), job_id, timeout=900, detach=True)
+    before = {u["name"] for u in PM.list_updates()} if code == 0 else set()
     for cmd in cmds:
         if code != 0:
             break
-        code = stream(cmd, job_id, detach=True)
-    reboot = PM.reboot_required()
+        code = stream(cmd, job_id, timeout=UPGRADE_TIMEOUT, detach=True)
+    inv = inventory()
+    after = {u["name"] for u in inv.get("updates", [])}
+    upgraded = len(before - after) if code == 0 else 0
+    reboot = inv["reboot_required"]
     LINK.send({"type": "job_output", "job_id": job_id,
                "data": "\n== finished with exit code %d, reboot required: %s ==\n" % (code, "yes" if reboot else "no")})
     LINK.send({"type": "job_done", "job_id": job_id, "exit_code": code,
-               "result": {"upgraded": count, "reboot_required": reboot}})
-    LINK.send({"type": "inventory", "inventory": inventory()})
+               "result": {"upgraded": upgraded, "reboot_required": reboot}})
+    LINK.send({"type": "inventory", "inventory": inv})
 
 
 def job_exec(job_id, command):
@@ -529,11 +588,20 @@ def job_exec(job_id, command):
     LINK.send({"type": "job_done", "job_id": job_id, "exit_code": code})
 
 
+def reboot_cmd():
+    if os.path.isdir("/run/systemd/system") and shutil.which("systemctl"):
+        return ["systemctl", "reboot"]
+    for cand in (["reboot"], ["/sbin/reboot"], ["shutdown", "-r", "now"], ["/sbin/shutdown", "-r", "now"]):
+        if shutil.which(cand[0]):
+            return cand
+    return ["reboot"]
+
+
 def job_reboot(job_id):
-    cmd = ["systemctl", "reboot"] if shutil.which("systemctl") else ["reboot"]
+    cmd = reboot_cmd()
     LINK.send({"type": "job_output", "job_id": job_id, "data": "Rebooting now (%s)…\n" % " ".join(cmd)})
     time.sleep(1)
-    code, _ = sh(cmd, timeout=60)
+    code = stream(cmd, job_id, timeout=60)
     LINK.send({"type": "job_done", "job_id": job_id, "exit_code": code})
 
 
@@ -546,6 +614,8 @@ TERMINALS = {}  # sid -> (pid, fd)
 
 
 def term_open(sid, cols, rows):
+    if sid in TERMINALS:
+        term_close(sid)
     try:
         shell = pwd.getpwuid(os.getuid()).pw_shell or "/bin/sh"
         home = pwd.getpwuid(os.getuid()).pw_dir or "/"
@@ -560,7 +630,10 @@ def term_open(sid, cols, rows):
         except OSError:
             pass
         os.environ.update(TERM="xterm-256color", HOME=home, LANG=os.environ.get("LANG", "C.UTF-8"))
-        os.execvp(shell, [shell, "-l"])
+        try:
+            os.execvp(shell, [shell, "-l"])
+        except OSError:
+            os._exit(127)
     TERMINALS[sid] = (pid, fd)
     term_resize(sid, cols, rows)
     bg(term_reader, sid, pid, fd)
@@ -586,7 +659,10 @@ def term_reader(sid, pid, fd):
 def term_resize(sid, cols, rows):
     t = TERMINALS.get(sid)
     if t and cols > 0 and rows > 0:
-        fcntl.ioctl(t[1], termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+        try:
+            fcntl.ioctl(t[1], termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+        except OSError:
+            pass
 
 
 def term_close(sid):
@@ -619,7 +695,10 @@ def handle(m):
     elif t == "term_input":
         tt = TERMINALS.get(m.get("sid"))
         if tt:
-            os.write(tt[1], m.get("data", "").encode())
+            try:
+                os.write(tt[1], m.get("data", "").encode())
+            except OSError:
+                pass
     elif t == "term_resize":
         term_resize(m.get("sid"), int(m.get("cols", 0)), int(m.get("rows", 0)))
     elif t == "term_close":
@@ -642,6 +721,7 @@ def run():
         bg(target)
     delay = 5
     while True:
+        ws = None
         try:
             ws = WebSocket(url, headers)
             log("connected to", cfg["hub"])
@@ -660,7 +740,10 @@ def run():
             delay = 300
         except Exception as e:
             log("connection lost:", e)
-        LINK.ws = None
+        finally:
+            LINK.ws = None
+            if ws is not None:
+                ws.close()
         for sid in list(TERMINALS):
             term_close(sid)
         time.sleep(delay)
@@ -676,7 +759,7 @@ def enroll(hub, token):
             res = json.load(r)
     except urllib.error.HTTPError as e:
         sys.exit("enrollment failed: %s %s" % (e.code, e.read().decode(errors="replace")))
-    os.makedirs(os.path.dirname(CONFIG), mode=0o700, exist_ok=True)
+    os.makedirs(os.path.dirname(os.path.abspath(CONFIG)), mode=0o700, exist_ok=True)
     fd = os.open(CONFIG, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
         json.dump({"hub": hub, "host_id": res["host_id"], "secret": res["secret"]}, f)

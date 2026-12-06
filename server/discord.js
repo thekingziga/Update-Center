@@ -22,7 +22,7 @@ export async function sendDiscord(text, approval = null) {
     const mention = approval ? [...allowed].map((id) => `<@${id}> `).join('') : '';
     await channel.send({ content: (mention + text).slice(0, 2000), components: approval ? approvalButtons(approval) : [] });
   } else if (DISCORD_WEBHOOK_URL) {
-    const extra = approval && PUBLIC_URL ? `\nApprove in the dashboard: ${PUBLIC_URL}/#/approvals` : '';
+    const extra = approval && PUBLIC_URL ? `\nApprove in the dashboard: ${PUBLIC_URL.replace(/\/$/, '')}/#/approvals` : '';
     const r = await fetch(DISCORD_WEBHOOK_URL, {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ content: (text + extra).slice(0, 2000), allowed_mentions: { parse: [] } }),
@@ -90,7 +90,8 @@ async function onCommand(i) {
 async function onButton(i) {
   const [, id, answer] = i.customId.split(':');
   const a = decideApproval(Number(id), answer === 'yes', `discord:${i.user.username}`);
-  await i.update({ content: `${i.message.content}\n${a.status === 'approved' ? '✅ Approved' : '🚫 Denied'} by ${i.user.username}`, components: [] });
+  const suffix = `\n${a.status === 'approved' ? '✅ Approved' : '🚫 Denied'} by ${i.user.username}`;
+  await i.update({ content: (i.message.content.slice(0, 2000 - suffix.length) + suffix), components: [] });
 }
 
 export async function startDiscordBot() {
@@ -124,8 +125,16 @@ export async function startDiscordBot() {
       if (i.isChatInputCommand()) await onCommand(i);
       else if (i.isButton() && i.customId.startsWith('approval:')) await onButton(i);
     } catch (e) {
-      if (i.isRepliable() && !i.replied) await i.reply({ content: `⚠️ ${e.message}`, flags: MessageFlags.Ephemeral }).catch(() => {});
+      if (i.isRepliable() && !i.replied && !i.deferred) await i.reply({ content: `⚠️ ${e.message}`, flags: MessageFlags.Ephemeral }).catch(() => {});
     }
   });
   await client.login(DISCORD_TOKEN);
+}
+
+export function stopDiscordBot() {
+  if (client) {
+    client.destroy();
+    client = null;
+    channel = null;
+  }
 }

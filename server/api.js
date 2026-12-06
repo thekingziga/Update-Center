@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { db, now, getHost, listHosts, setHostJson, jobRow, DEFAULT_POLICY } from './db.js';
 import * as auth from './auth.js';
 import { publicHost, metricsHistory, disconnectAgent } from './agents.js';
-import { startJob, refreshHost, decideApproval, pendingApprovals, JOB_KINDS } from './actions.js';
+import { startJob, refreshHost, decideApproval, pendingApprovals, clearCompletedJobs, JOB_KINDS } from './actions.js';
 import { broadcast } from './ui.js';
 
 export class HttpError extends Error {
@@ -13,7 +13,7 @@ const bad = (msg) => { throw new HttpError(400, msg); };
 
 export function baseUrl(req) {
   if (process.env.PUBLIC_URL) return process.env.PUBLIC_URL.replace(/\/$/, '');
-  const proto = process.env.TRUST_PROXY === '1' && req.headers['x-forwarded-proto'] || 'http';
+  const proto = process.env.TRUST_PROXY === '1' && req.headers['x-forwarded-proto']?.split(',')[0].trim() || 'http';
   return `${proto}://${req.headers.host}`;
 }
 
@@ -22,8 +22,9 @@ export function clientIp(req) {
 }
 
 function validatePolicy(input, current) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) bad('policy must be an object');
   const p = { ...current };
-  for (const [k, v] of Object.entries(input || {})) {
+  for (const [k, v] of Object.entries(input)) {
     if (!(k in DEFAULT_POLICY)) bad(`unknown policy field ${k}`);
     const ok = {
       auto_update: typeof v === 'boolean', security_only: typeof v === 'boolean', alert_offline: typeof v === 'boolean',
@@ -75,7 +76,7 @@ function loginResponse(req, res, u) {
 
 route('POST', '/api/logout', ({ req, res }) => {
   auth.destroySession(auth.parseCookies(req.headers.cookie)[auth.COOKIE]);
-  res.setHeader('Set-Cookie', auth.sessionCookie('', false));
+  res.setHeader('Set-Cookie', auth.sessionCookie('', baseUrl(req).startsWith('https')));
   return { ok: true };
 });
 
@@ -102,6 +103,8 @@ route('PATCH', '/api/hosts/:id', ({ params, body }) => {
   const host = hostOr404(params.id);
   if (body.name !== undefined) {
     if (typeof body.name !== 'string' || !/^[\w.-]{1,63}$/.test(body.name)) bad('name: letters, digits, . _ -');
+    const clash = db.prepare('SELECT id FROM hosts WHERE lower(name) = lower(?) AND id != ?').get(body.name, host.id);
+    if (clash) throw new HttpError(409, 'another host already uses that name');
     db.prepare('UPDATE hosts SET name = ? WHERE id = ?').run(body.name, host.id);
   }
   if (body.policy !== undefined) setHostJson(host.id, 'policy', validatePolicy(body.policy, host.policy));
@@ -129,6 +132,12 @@ route('POST', '/api/hosts/:id/jobs', ({ params, body, user }) => {
   if (!JOB_KINDS.includes(body.kind)) bad('unknown job kind');
   try { return startJob(params.id, body.kind, body.params || {}, `web:${user.username}`); }
   catch (e) { throw new HttpError(409, e.message); }
+});
+
+route('DELETE', '/api/hosts/:id/jobs', ({ params }) => {
+  hostOr404(params.id);
+  const deleted = clearCompletedJobs(params.id);
+  return { ok: true, deleted };
 });
 
 // --- jobs, approvals, events -------------------------------------------------
@@ -171,8 +180,9 @@ route('POST', '/api/agent/enroll', ({ body }) => {
   const used = db.prepare(`UPDATE enroll_tokens SET used_at = ? WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?`)
     .run(now(), auth.sha256(body.token), now());
   if (!used.changes) throw new HttpError(403, 'invalid, used or expired enrollment token');
-  let name = String(body.hostname || 'host').replace(/[^\w.-]/g, '-').slice(0, 50) || 'host';
-  for (let i = 2; db.prepare('SELECT 1 FROM hosts WHERE name = ?').get(name); i++) name = `${name.replace(/-\d+$/, '')}-${i}`;
+  const base = String(body.hostname || 'host').replace(/[^\w.-]/g, '-').slice(0, 50) || 'host';
+  let name = base;
+  for (let i = 2; db.prepare('SELECT 1 FROM hosts WHERE lower(name) = lower(?)').get(name); i++) name = `${base}-${i}`;
   const id = randomUUID();
   const secret = auth.randomToken();
   db.prepare('INSERT INTO hosts (id, name, token_hash, created_at) VALUES (?, ?, ?, ?)').run(id, name, auth.sha256(secret), now());
@@ -193,7 +203,9 @@ export async function handleApi(req, res, url) {
       if (!String(req.headers['content-type']).startsWith('application/json')) throw new HttpError(415, 'JSON required');
       body = await readJson(req);
     }
-    const params = Object.fromEntries(r.keys.map((k, i) => [k, decodeURIComponent(m[i + 1])]));
+    let params;
+    try { params = Object.fromEntries(r.keys.map((k, i) => [k, decodeURIComponent(m[i + 1])])); }
+    catch { bad('invalid URL encoding'); }
     return r.handler({ req, res, url, user, body, params });
   }
   throw new HttpError(404, 'not found');
@@ -208,6 +220,8 @@ async function readJson(req) {
     chunks.push(c);
   }
   if (!size) return {};
-  try { const v = JSON.parse(Buffer.concat(chunks)); return v && typeof v === 'object' ? v : {}; }
-  catch { throw new HttpError(400, 'invalid JSON'); }
+  try {
+    const v = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+  } catch { throw new HttpError(400, 'invalid JSON'); }
 }

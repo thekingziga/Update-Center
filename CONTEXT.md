@@ -101,3 +101,42 @@ Discord `/run` (gated), agent self-update.
   and `thekingziga/update-center-agent`, tags `0.1.0` + `latest`, platforms amd64/arm64/armv7.
   Verified the published hub image pulls and runs. Repo secrets for the release workflow
   are not set yet (user to add DOCKERHUB_USERNAME/DOCKERHUB_TOKEN); no git tag created yet.
+
+### 2026-12-06 — Session 3
+- User asked: compare the older local `Update_Center` (Next.js + Go auto-updater) folder against this
+  GitHub repo, combine anything useful, audit for bugs/issues, verify everything builds and passes tests,
+  and push to GitHub.
+- Merged useful ideas from the older prototype:
+  - Fleet summary stats bar on the Hosts dashboard (total hosts, online, pending updates, reboots needed).
+  - Clear completed jobs button (`DELETE /api/hosts/:id/jobs`) in host Jobs tab.
+  - Clipboard copy fallback (`textarea` + `execCommand`) for non-HTTPS LAN access.
+  - Graceful `SIGINT`/`SIGTERM` shutdown in `server/index.js` (closes Discord client, WS, HTTP, SQLite).
+  - Startup sweep for orphaned `running` jobs (`failOrphanedJobs`) after a hub restart.
+  - Agent upgrade timeout (`UPGRADE_TIMEOUT`, default 3600s) with timeout message logging, improved
+    `/etc/os-release` parsing (quotes/comments/`NAME`+`VERSION_ID` fallback), and reliable `reboot_cmd()`
+    checking `/run/systemd/system` before `systemctl reboot` with `reboot`/`shutdown -r now` fallbacks.
+- Fixed critical & subtle bugs discovered during audit:
+  - **Web UI (`public/app.js`)**: `api()` omitted `Content-Type: application/json` on non-GET requests
+    without a body, breaking *Check all*, *Check updates*, *Remove host*, and *Sign out* with HTTP 415;
+    `crypto.randomUUID()` crashed terminal open on non-HTTPS LAN URLs (added `crypto.getRandomValues`
+    fallback); `navigator.clipboard.writeText()` crashed on non-HTTPS URLs; `host_removed` now prunes
+    pending approvals and redirects if viewing the removed host; fixed job log placeholder/title live updates
+    and live host Activity tab updates.
+  - **Hub (`server/*.js`)**: implemented missing failed-systemd-unit alerts advertised in README;
+    `parseCookies` no longer throws `URIError` on malformed cookies; `authenticateAgent` uses
+    `timingSafeEqual`; `isOnline` checks `readyState === 1`; `startJob` checks `sendToAgent` result;
+    `DELETE /api/hosts/:id` cleans up `history` and `offlineTimers`; case-insensitive host name uniqueness
+    on enroll & rename (preserving `-1` suffixes); logout cookie preserves `Secure` flag on HTTPS;
+    `scheduler.js` prunes expired sessions and enrollment tokens; safe URL/param decoding and HEAD support.
+  - **Agent (`agent/uc-agent.py`, `agent/install.sh`)**: `Metrics.net()` uses `time.monotonic()` and clamps
+    negative deltas; `job_upgrade()` computes accurate upgraded package count (handles `security_only` and
+    held-back packages); closed WebSocket sockets on error/reconnect; exact case-sensitive
+    `Sec-WebSocket-Accept` check and IPv6 Host header brackets; `os._exit(127)` guard in `term_open` child;
+    `\040` unescaping in `/proc/mounts`; `/run/reboot-required.pkgs` fallback; `install.sh` arg validation
+    and `DEBIAN_FRONTEND=noninteractive`.
+  - **Security & hygiene**: patched 2 high-severity transitive npm vulnerabilities (`ws`, `undici`) via
+    `npm audit fix`; added `.gitattributes` to enforce LF line endings for shell/Python scripts.
+- Added automated test suites (`test/hub.test.js` via `node:test`, `test/test_agent.py` via `unittest`)
+  wired into `package.json` (`npm test`). All syntax checks and tests pass.
+  (Note: `.github/workflows/ci.yml` was left untouched on push because the PAT lacks `workflow` scope;
+  add `npm test` and `python -m unittest discover -s test -v` to CI if desired.)

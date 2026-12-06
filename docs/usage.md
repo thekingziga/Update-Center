@@ -1,7 +1,7 @@
 # Using Update Center
 
 ## Dashboard (Hosts)
-One card per server: online dot, uptime, OS, CPU / RAM / disk bars, Raspberry Pi temperature and badges:
+Summary bar (total hosts, online, pending updates, reboots needed) plus one card per server: online dot, uptime, OS, CPU / RAM / disk bars, Raspberry Pi temperature and badges:
 `N updates · M security`, `reboot required`, `approval pending`, `failed unit(s)`, `auto 04:00`.
 
 - **Check all** — every online host re-checks its available updates.
@@ -30,7 +30,7 @@ Tabs:
 - **Terminal** — a full root shell in the browser. Everything works: `htop`, `bashtop`/`btop`, `nano`, `vim`,
   `journalctl -f`, `docker ps`… Closing the tab or leaving the page ends the session. **New session** starts a fresh one.
   (Install `bashtop` with `sudo apt install bashtop` or `btop`.)
-- **Jobs** — history of upgrades, reboots and commands with full output. The **Run** box executes any shell
+- **Jobs** — history of upgrades, reboots and commands with full output, plus **Clear completed** to tidy finished entries. The **Run** box executes any shell
   command as root (`sh -c`, 1 hour timeout) and streams the output.
 - **Policy** — automation for this host (below).
 - **Activity** — everything that happened to this host.

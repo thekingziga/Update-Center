@@ -77,7 +77,12 @@ export function jobRow(row, withOutput = false) {
 }
 
 export function logEvent(hostId, level, message) {
+  const created_at = now();
   const info = db.prepare('INSERT INTO events (host_id, level, message, created_at) VALUES (?, ?, ?, ?)')
-    .run(hostId, level, message, now());
-  return { id: Number(info.lastInsertRowid), host_id: hostId, level, message, created_at: now() };
+    .run(hostId, level, message, created_at);
+  return { id: Number(info.lastInsertRowid), host_id: hostId, level, message, created_at };
+}
+
+export function closeDb() {
+  try { db.close(); } catch { /* already closed */ }
 }

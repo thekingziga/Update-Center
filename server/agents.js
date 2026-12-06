@@ -1,4 +1,5 @@
 // Agent connections: authentication, message handling, liveness and alerts.
+import { timingSafeEqual } from 'node:crypto';
 import { db, now, getHost, setHostJson } from './db.js';
 import { sha256 } from './auth.js';
 import { broadcast, toTerminal, endHostTerminals } from './ui.js';
@@ -11,7 +12,7 @@ const offlineTimers = new Map();
 const OFFLINE_GRACE_MS = 2 * 60 * 1000;
 const REBOOT_GRACE_MS = 10 * 60 * 1000;
 
-export const isOnline = (id) => agents.has(id);
+export const isOnline = (id) => agents.get(id)?.readyState === 1;
 export const metricsHistory = (id) => history.get(id) || [];
 
 export function sendToAgent(id, msg) {
@@ -22,7 +23,15 @@ export function sendToAgent(id, msg) {
 }
 
 export function disconnectAgent(id) {
-  agents.get(id)?.close(4001, 'removed');
+  clearTimeout(offlineTimers.get(id));
+  offlineTimers.delete(id);
+  history.delete(id);
+  endHostTerminals(id);
+  const ws = agents.get(id);
+  if (ws) {
+    agents.delete(id);
+    ws.close(4001, 'removed');
+  }
 }
 
 /** Public view of a host for the UI/Discord. */
@@ -33,7 +42,10 @@ export function authenticateAgent(req) {
   const m = /^Bearer ([\w-]+):(\S+)$/.exec(req.headers.authorization || '');
   if (!m) return null;
   const row = db.prepare('SELECT token_hash FROM hosts WHERE id = ?').get(m[1]);
-  return row && row.token_hash === sha256(m[2]) ? m[1] : null;
+  if (!row) return null;
+  const a = Buffer.from(row.token_hash, 'hex');
+  const b = Buffer.from(sha256(m[2]), 'hex');
+  return a.length === b.length && timingSafeEqual(a, b) ? m[1] : null;
 }
 
 export function handleAgentConnection(ws, hostId) {
@@ -71,6 +83,7 @@ function onMessage(id, m) {
 
 function onHello(id, m) {
   const host = getHost(id);
+  if (!host) return;
   setHostJson(id, 'info', { ...(m.info || {}), agent_version: m.agent_version });
   const state = { ...host.state };
   clearTimeout(offlineTimers.get(id));
@@ -86,6 +99,7 @@ function onHello(id, m) {
 }
 
 function onMetrics(id, metrics) {
+  if (!getHost(id)) return;
   metrics.at = now();
   setHostJson(id, 'metrics', metrics);
   const h = history.get(id) || [];
@@ -98,14 +112,17 @@ function onMetrics(id, metrics) {
 
 function checkDisk(id, metrics) {
   const host = getHost(id);
+  if (!host) return;
   const limit = host.policy.alert_disk_pct;
   if (!limit) return;
   const worst = Math.max(0, ...(metrics.disks || []).map((d) => d.pct));
   const state = host.state;
   if (worst >= limit && !state.disk_alerted) {
-    const disk = metrics.disks.find((d) => d.pct === worst);
-    notify(`💾 **${host.name}**: disk \`${disk.mount}\` is ${worst}% full.`, { hostId: id, level: 'warn' });
-    setHostJson(id, 'state', { ...state, disk_alerted: true });
+    const disk = (metrics.disks || []).find((d) => d.pct === worst);
+    if (disk) {
+      notify(`💾 **${host.name}**: disk \`${disk.mount}\` is ${worst}% full.`, { hostId: id, level: 'warn' });
+      setHostJson(id, 'state', { ...state, disk_alerted: true });
+    }
   } else if (worst < limit - 5 && state.disk_alerted) {
     setHostJson(id, 'state', { ...state, disk_alerted: false });
   }
@@ -113,13 +130,19 @@ function checkDisk(id, metrics) {
 
 function onInventory(id, inv) {
   const host = getHost(id);
+  if (!host) return;
   const prev = host.inventory.updates?.length || 0;
+  const prevFailed = new Set(host.inventory.failed_units || []);
   inv.checked_at = now();
   setHostJson(id, 'inventory', inv);
   const n = inv.updates?.length || 0;
   if (n > prev) {
     const sec = inv.updates.filter((u) => u.security).length;
     notify(`📦 **${host.name}**: ${n} update(s) available${sec ? ` (${sec} security)` : ''}.`, { hostId: id });
+  }
+  const newFailed = (inv.failed_units || []).filter((u) => !prevFailed.has(u));
+  if (newFailed.length) {
+    notify(`⚠️ **${host.name}**: failed systemd unit(s): ${newFailed.map((u) => `\`${u}\``).join(', ')}.`, { hostId: id, level: 'warn' });
   }
   broadcast({ type: 'host_update', host: publicHost(getHost(id)) });
 }
@@ -132,6 +155,7 @@ function onDisconnect(id) {
   broadcast({ type: 'host_update', host: publicHost(host) });
   const rebooting = host.state.rebooting;
   if (!rebooting && !host.policy.alert_offline) return;
+  clearTimeout(offlineTimers.get(id));
   offlineTimers.set(id, setTimeout(() => {
     offlineTimers.delete(id);
     const h = getHost(id);

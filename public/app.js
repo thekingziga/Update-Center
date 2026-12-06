@@ -16,6 +16,30 @@ const when = (t) => t ? new Date(t).toLocaleString() : '';
 const level = (p) => p >= 90 ? 'err' : p >= 75 ? 'warn' : '';
 const maxDisk = (m) => Math.max(0, ...((m && m.disks) || []).map((d) => d.pct));
 
+function uuid() {
+  if (crypto.randomUUID) return crypto.randomUUID();
+  const b = new Uint8Array(16);
+  crypto.getRandomValues(b);
+  b[6] = (b[6] & 0x0f) | 0x40;
+  b[8] = (b[8] & 0x3f) | 0x80;
+  return [...b].map((x, i) => ([4, 6, 8, 10].includes(i) ? '-' : '') + x.toString(16).padStart(2, '0')).join('');
+}
+
+async function copyText(text) {
+  if (navigator.clipboard?.writeText) {
+    try { await navigator.clipboard.writeText(text); return; } catch { /* fallback below */ }
+  }
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.cssText = 'position:fixed;opacity:0';
+  document.body.appendChild(ta);
+  ta.select();
+  const ok = document.execCommand('copy');
+  ta.remove();
+  if (!ok) throw new Error('Copy failed — select and copy manually.');
+}
+
 function toast(msg, isErr = false) {
   const el = document.createElement('div');
   el.className = isErr ? 'err' : '';
@@ -25,9 +49,10 @@ function toast(msg, isErr = false) {
 }
 
 async function api(method, path, body) {
-  const r = await fetch(path, { method, headers: body ? { 'Content-Type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined });
+  const headers = method !== 'GET' ? { 'Content-Type': 'application/json' } : {};
+  const r = await fetch(path, { method, headers, body: body !== undefined ? JSON.stringify(body) : undefined });
   const data = await r.json().catch(() => ({}));
-  if (r.status === 401 && path !== '/api/login') { S.user = null; route(); }
+  if (r.status === 401 && path !== '/api/login') { S.user = null; S.ws?.close(); route(); }
   if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
   return data;
 }
@@ -59,7 +84,11 @@ function onLive(m) {
       break;
     case 'host_removed':
       S.hosts.delete(m.id);
+      S.approvals = S.approvals.filter((a) => a.host_id !== m.id);
+      renderBadge();
       if (S.view === 'hosts') renderHostGrid();
+      if (S.view === 'approvals') run(viewApprovals)();
+      if (d?.id === m.id) location.hash = '#/';
       break;
     case 'host_metrics': {
       const h = S.hosts.get(m.id);
@@ -77,12 +106,16 @@ function onLive(m) {
         const i = d.jobs.findIndex((j) => j.id === m.job.id);
         if (i >= 0) d.jobs[i] = m.job; else d.jobs.unshift(m.job);
         renderJobs();
+        if (d.openJob === m.job.id) {
+          $('#job-title').textContent = `#${m.job.id} ${m.job.kind === 'exec' ? m.job.params.command : m.job.kind} — ${m.job.status}`;
+        }
       }
       break;
     case 'job_output':
       if (d?.openJob === m.job_id) {
         const pre = $('#job-log');
         const atBottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 40;
+        if (pre.dataset.placeholder) { pre.textContent = ''; delete pre.dataset.placeholder; }
         pre.textContent += m.data;
         if (atBottom) pre.scrollTop = pre.scrollHeight;
       }
@@ -91,11 +124,12 @@ function onLive(m) {
       S.approvals = S.approvals.filter((a) => a.id !== m.approval.id);
       if (m.approval.status === 'pending') S.approvals.push(m.approval);
       renderBadge();
-      if (S.view === 'approvals') viewApprovals();
+      if (S.view === 'approvals') run(viewApprovals)();
       if (d?.id === m.approval.host_id) renderDetailParts();
       break;
     case 'event':
-      if (S.view === 'activity') prependEvent(m.event);
+      if (S.view === 'activity') prependEvent($('#events'), m.event);
+      if (d?.id === m.event.host_id && d.tab === 'activity') prependEvent($('#host-events'), m.event);
       if (m.event.level === 'error') toast(m.event.message.replace(/\*\*|`/g, ''), true);
       break;
     case 'term_output':
@@ -155,7 +189,7 @@ function viewAuth(setup) {
   $('#auth').onsubmit = run(async (e) => {
     e.preventDefault();
     const f = new FormData(e.target);
-    const r = await api('POST', setup ? '/api/setup' : '/api/login', { username: f.get('username'), password: f.get('password') });
+    const r = await api('POST', setup ? '/api/setup' : '/api/login', { username: String(f.get('username') || '').trim(), password: f.get('password') });
     S.user = r.user;
     await startSession();
     route();
@@ -172,17 +206,19 @@ function viewHosts() {
   S.view = 'hosts';
   app.innerHTML = `<div class="row spread"><h1>Hosts</h1><div class="row">
       <button id="check-all">Check all</button><button id="update-all" class="primary">Update all</button></div></div>
+    <div id="fleet-stats" class="stats" style="margin-top:14px"></div>
     <div id="host-grid" class="grid" style="margin-top:16px"></div>`;
   $('#check-all').onclick = run(async () => {
     const online = [...S.hosts.values()].filter((h) => h.online);
-    await Promise.all(online.map((h) => api('POST', `/api/hosts/${h.id}/refresh`)));
+    if (!online.length) return toast('No online hosts.');
+    await Promise.all(online.map((h) => api('POST', `/api/hosts/${encodeURIComponent(h.id)}/refresh`)));
     toast(`Checking ${online.length} host(s)…`);
   });
   $('#update-all').onclick = run(async () => {
     const targets = [...S.hosts.values()].filter((h) => h.online && h.inventory.updates?.length);
     if (!targets.length) return toast('Nothing to update.');
     if (!confirm(`Install updates on ${targets.length} host(s): ${targets.map((h) => h.name).join(', ')}?`)) return;
-    const res = await Promise.allSettled(targets.map((h) => api('POST', `/api/hosts/${h.id}/jobs`, { kind: 'upgrade' })));
+    const res = await Promise.allSettled(targets.map((h) => api('POST', `/api/hosts/${encodeURIComponent(h.id)}/jobs`, { kind: 'upgrade' })));
     toast(`Started ${res.filter((r) => r.status === 'fulfilled').length} upgrade(s).`);
   });
   renderHostGrid();
@@ -196,6 +232,18 @@ function renderHostGrid() {
   const grid = $('#host-grid');
   if (!grid) return;
   const hosts = [...S.hosts.values()].sort((a, b) => a.name.localeCompare(b.name));
+  const stats = $('#fleet-stats');
+  if (stats) {
+    const online = hosts.filter((h) => h.online).length;
+    const withUpdates = hosts.filter((h) => h.inventory.updates?.length).length;
+    const totalUpdates = hosts.reduce((acc, h) => acc + (h.inventory.updates?.length || 0), 0);
+    const needReboot = hosts.filter((h) => h.inventory.reboot_required).length;
+    stats.hidden = !hosts.length;
+    stats.innerHTML = `<div class="stat"><span class="muted small">Hosts</span><b>${hosts.length}</b></div>
+      <div class="stat"><span class="muted small">Online</span><b class="${online === hosts.length ? 'ok' : 'warn'}">${online} / ${hosts.length}</b></div>
+      <div class="stat"><span class="muted small">Pending updates</span><b class="${totalUpdates ? 'warn' : 'ok'}">${totalUpdates}${withUpdates ? ` <span class="muted small">(${withUpdates} host${withUpdates === 1 ? '' : 's'})</span>` : ''}</b></div>
+      <div class="stat"><span class="muted small">Reboot needed</span><b class="${needReboot ? 'err' : 'ok'}">${needReboot}</b></div>`;
+  }
   if (!hosts.length) {
     grid.innerHTML = `<div class="card"><h2>No hosts yet</h2><p class="muted">Install the agent on a server to see it here.</p><a class="btn" href="#/add">Add your first host</a></div>`;
     return;
@@ -236,16 +284,28 @@ async function viewHost(id) {
     <section data-panel="jobs" class="stack"><form id="exec-form" class="row card">
         <input name="command" placeholder="Run a command as root, e.g. systemctl restart nginx" style="flex:1;min-width:220px" required>
         <button class="primary">Run</button></form>
-      <div class="grid2"><div class="card table-wrap"><table><thead><tr><th>#</th><th>Job</th><th>Status</th><th>By</th><th>When</th></tr></thead><tbody id="jobs-body"></tbody></table></div>
+      <div class="grid2"><div class="card table-wrap"><div class="row spread" style="margin-bottom:8px"><h2>History</h2><button id="clear-jobs" class="small">Clear completed</button></div><table><thead><tr><th>#</th><th>Job</th><th>Status</th><th>By</th><th>When</th></tr></thead><tbody id="jobs-body"></tbody></table></div>
       <div class="card"><h3 id="job-title">Select a job to see its output</h3><pre class="log" id="job-log"></pre></div></div></section>
     <section data-panel="policy" id="p-policy"></section>
     <section data-panel="activity" id="p-activity"></section>`;
   for (const b of document.querySelectorAll('.tabs button')) b.onclick = () => showTab(b.dataset.tab);
   $('#exec-form').onsubmit = run(async (e) => {
     e.preventDefault();
-    const job = await api('POST', `/api/hosts/${id}/jobs`, { kind: 'exec', params: { command: e.target.command.value } });
+    const job = await api('POST', `/api/hosts/${encodeURIComponent(id)}/jobs`, { kind: 'exec', params: { command: e.target.command.value } });
+    if (!S.detail.jobs.some((j) => j.id === job.id)) S.detail.jobs.unshift(job);
     e.target.reset();
     openJob(job.id);
+  });
+  $('#clear-jobs').onclick = run(async () => {
+    const r = await api('DELETE', `/api/hosts/${encodeURIComponent(id)}/jobs`);
+    S.detail.jobs = S.detail.jobs.filter((j) => j.status === 'running');
+    if (S.detail.openJob && !S.detail.jobs.some((j) => j.id === S.detail.openJob)) {
+      S.detail.openJob = null;
+      $('#job-title').textContent = 'Select a job to see its output';
+      $('#job-log').textContent = '';
+    }
+    renderJobs();
+    toast(r.deleted ? `Cleared ${r.deleted} completed job(s).` : 'No completed jobs to clear.');
   });
   renderDetailParts();
   renderPolicy();
@@ -260,7 +320,7 @@ function showTab(tab) {
   for (const p of document.querySelectorAll('[data-panel]')) p.hidden = p.dataset.panel !== tab;
   if (tab === 'terminal') { if (!S.detail.term) openTerminal(); else S.detail.fit.fit(); S.detail.term.focus(); }
   if (tab === 'jobs') renderJobs();
-  if (tab === 'activity') renderHostActivity();
+  if (tab === 'activity') run(renderHostActivity)();
 }
 
 function renderDetailParts() {
@@ -286,26 +346,27 @@ function renderHead() {
       <button id="a-reboot" class="danger" ${off || busy ? 'disabled' : ''}>Reboot</button>
       <button id="a-remove" class="danger">Remove</button>
     </div></div>`;
-  const id = h.id;
+  const eid = encodeURIComponent(h.id);
   $('#rename').onclick = run(async () => {
     const name = prompt('New name', h.name);
-    if (name && name !== h.name) await api('PATCH', `/api/hosts/${id}`, { name });
+    if (name && name !== h.name) await api('PATCH', `/api/hosts/${eid}`, { name });
   });
-  $('#a-check').onclick = run(async () => { await api('POST', `/api/hosts/${id}/refresh`); toast('Checking for updates…'); });
+  $('#a-check').onclick = run(async () => { await api('POST', `/api/hosts/${eid}/refresh`); toast('Checking for updates…'); });
   const upgrade = (security_only) => run(async () => {
-    const job = await api('POST', `/api/hosts/${id}/jobs`, { kind: 'upgrade', params: { security_only } });
+    const job = await api('POST', `/api/hosts/${eid}/jobs`, { kind: 'upgrade', params: { security_only } });
+    if (!S.detail.jobs.some((j) => j.id === job.id)) S.detail.jobs.unshift(job);
     showTab('jobs'); openJob(job.id);
   });
   $('#a-update').onclick = upgrade(false);
   $('#a-security').onclick = upgrade(true);
   $('#a-reboot').onclick = run(async () => {
     if (!confirm(`Reboot ${h.name} now?`)) return;
-    await api('POST', `/api/hosts/${id}/jobs`, { kind: 'reboot' });
+    await api('POST', `/api/hosts/${eid}/jobs`, { kind: 'reboot' });
     toast(`${h.name} is rebooting…`);
   });
   $('#a-remove').onclick = run(async () => {
     if (!confirm(`Remove ${h.name}? Its agent will be disconnected and can no longer log in.\nTo uninstall on the server run:\ncurl -fsSL ${location.origin}/install.sh | sudo sh -s -- --uninstall`)) return;
-    await api('DELETE', `/api/hosts/${id}`);
+    await api('DELETE', `/api/hosts/${eid}`);
     location.hash = '#/';
   });
 }
@@ -397,7 +458,13 @@ const openJob = run(async (id) => {
   if (S.detail?.openJob !== id) return;
   $('#job-title').textContent = `#${job.id} ${job.kind === 'exec' ? job.params.command : job.kind} — ${job.status}`;
   const pre = $('#job-log');
-  pre.textContent = job.output || (job.status === 'running' ? 'waiting for output…\n' : '(no output)');
+  if (job.output) {
+    delete pre.dataset.placeholder;
+    pre.textContent = job.output;
+  } else {
+    pre.dataset.placeholder = '1';
+    pre.textContent = job.status === 'running' ? 'waiting for output…\n' : '(no output)';
+  }
   pre.scrollTop = pre.scrollHeight;
 });
 
@@ -429,14 +496,14 @@ function renderPolicy() {
       days: [...f.querySelectorAll('[name=day]:checked')].map((c) => Number(c.value)),
       time: f.time.value, reboot: f.reboot.value, check_hours: Number(f.check_hours.value), alert_disk_pct: Number(f.alert_disk_pct.value),
     };
-    await api('PATCH', `/api/hosts/${S.detail.id}`, { policy });
+    await api('PATCH', `/api/hosts/${encodeURIComponent(S.detail.id)}`, { policy });
     toast('Policy saved.');
   });
 }
 
 async function renderHostActivity() {
   const events = await api('GET', `/api/events?host=${encodeURIComponent(S.detail.id)}`);
-  $('#p-activity').innerHTML = `<div class="card">${events.map(eventHtml).join('') || '<p class="muted">No activity yet.</p>'}</div>`;
+  $('#p-activity').innerHTML = `<div class="card" id="host-events">${events.map(eventHtml).join('') || '<p class="muted empty">No activity yet.</p>'}</div>`;
 }
 
 // ---------------------------------------------------------------- terminal
@@ -456,9 +523,12 @@ function openTerminal() {
   term.loadAddon(fit);
   term.open($('#terminal'));
   fit.fit();
-  d.term = term; d.fit = fit; d.sid = crypto.randomUUID();
+  d.term = term; d.fit = fit; d.sid = uuid();
   if (!host().online) term.write('\x1b[31mHost is offline.\x1b[0m\r\n');
-  wsSend({ type: 'term_open', sid: d.sid, host_id: d.id, cols: term.cols, rows: term.rows });
+  if (!wsSend({ type: 'term_open', sid: d.sid, host_id: d.id, cols: term.cols, rows: term.rows })) {
+    term.write('\x1b[31m[hub connection not ready — click New session once connected]\x1b[0m\r\n');
+    d.sid = null;
+  }
   term.onData((data) => d.sid && wsSend({ type: 'term_input', sid: d.sid, data }));
   term.onResize(({ cols, rows }) => d.sid && wsSend({ type: 'term_resize', sid: d.sid, cols, rows }));
   d.ro = new ResizeObserver(() => { if (d.tab === 'terminal') fit.fit(); });
@@ -496,9 +566,13 @@ const eventHtml = (e) => `<div class="event"><span class="muted small">${when(e.
 async function viewActivity() {
   S.view = 'activity';
   const events = await api('GET', '/api/events');
-  app.innerHTML = `<h1>Activity</h1><div class="card" id="events" style="margin-top:16px">${events.map(eventHtml).join('') || '<p class="muted">No activity yet.</p>'}</div>`;
+  app.innerHTML = `<h1>Activity</h1><div class="card" id="events" style="margin-top:16px">${events.map(eventHtml).join('') || '<p class="muted empty">No activity yet.</p>'}</div>`;
 }
-function prependEvent(e) { $('#events')?.insertAdjacentHTML('afterbegin', eventHtml(e)); }
+function prependEvent(box, e) {
+  if (!box) return;
+  box.querySelector('.empty')?.remove();
+  box.insertAdjacentHTML('afterbegin', eventHtml(e));
+}
 
 function viewAdd() {
   S.view = 'add';
@@ -515,7 +589,7 @@ function viewAdd() {
       ${box('Option B — Docker container (host needs Docker + python3)', r.docker_command, 1)}
       <p class="muted small">Use only one option per server. The token works once.</p></div>`;
     for (const b of document.querySelectorAll('[data-copy]')) {
-      b.onclick = () => navigator.clipboard.writeText([r.command, r.docker_command][b.dataset.copy]).then(() => toast('Copied.'));
+      b.onclick = run(async () => { await copyText([r.command, r.docker_command][b.dataset.copy]); toast('Copied.'); });
     }
   });
 }

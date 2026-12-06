@@ -25,8 +25,11 @@ export function startJob(hostId, kind, params, source) {
   const info = db.prepare(`INSERT INTO jobs (host_id, kind, params, source, status, created_at)
     VALUES (?, ?, ?, ?, 'running', ?)`).run(hostId, kind, JSON.stringify(clean), source, now());
   const job = jobRow(db.prepare('SELECT * FROM jobs WHERE id = ?').get(info.lastInsertRowid));
+  if (!sendToAgent(hostId, { type: 'job', job_id: job.id, kind, params: clean })) {
+    db.prepare('DELETE FROM jobs WHERE id = ?').run(job.id);
+    throw new Error(`${host.name} is offline`);
+  }
   if (kind === 'reboot') setHostJson(hostId, 'state', { ...host.state, rebooting: true });
-  sendToAgent(hostId, { type: 'job', job_id: job.id, kind, params: clean });
   broadcast({ type: 'job_update', job });
   const what = kind === 'exec' ? `\`${clean.command.slice(0, 80)}\`` : kind + (clean.security_only ? ' (security only)' : '');
   notify(`▶️ **${host.name}**: ${what} started by ${source}.`, { hostId, quiet: kind === 'exec' });
@@ -48,6 +51,7 @@ export function finishJob(hostId, m) {
   const job = jobRow(db.prepare('SELECT * FROM jobs WHERE id = ?').get(row.id));
   broadcast({ type: 'job_update', job });
   const host = getHost(hostId);
+  if (!host) return;
 
   if (job.kind === 'reboot') {
     if (!ok) {
@@ -90,6 +94,23 @@ export function failRunningJobs(hostId, reason) {
   }
 }
 
+/** Cleans up any jobs left in 'running' state after a hub restart/crash. */
+export function failOrphanedJobs(reason = 'hub restarted') {
+  const rows = db.prepare(`SELECT id, kind FROM jobs WHERE status = 'running'`).all();
+  for (const r of rows) {
+    const success = r.kind === 'reboot';
+    db.prepare(`UPDATE jobs SET status = ?, output = output || ?, finished_at = ? WHERE id = ?`)
+      .run(success ? 'success' : 'failed', `\n[${reason}]\n`, now(), r.id);
+  }
+  return rows.length;
+}
+
+/** Deletes completed (non-running) jobs for a host. */
+export function clearCompletedJobs(hostId) {
+  const r = db.prepare(`DELETE FROM jobs WHERE host_id = ? AND status != 'running'`).run(hostId);
+  return Number(r.changes);
+}
+
 export const approvalRow = (id) => db.prepare(
   'SELECT a.*, h.name AS host_name FROM approvals a JOIN hosts h ON h.id = a.host_id WHERE a.id = ?').get(id);
 
@@ -126,5 +147,6 @@ export function decideApproval(id, approve, by) {
 export function refreshHost(hostId) {
   if (!sendToAgent(hostId, { type: 'refresh' })) throw new Error('host is offline');
   const host = getHost(hostId);
+  if (!host) return;
   setHostJson(hostId, 'state', { ...host.state, refresh_requested_at: now() });
 }
