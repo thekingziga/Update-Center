@@ -200,3 +200,9 @@ Discord `/run` (gated), agent self-update.
       in `agent/docker-compose.yml`, and `scripts/release-docker.sh` for multi-arch Docker Hub publishing.
 - Verified JS syntax, Python compile, shell syntax (`install.sh`, `docker-entrypoint.sh`, `release-docker.sh`),
   hub integration/scheduler tests, and Python unit tests; pushed to GitHub.
+- Pushed tag `v0.2.1` to trigger `.github/workflows/docker.yml` (run `47699181159`), which failed at
+  `docker/login-action` because `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` Actions secrets are not set yet
+  (and this Windows PC has neither Docker Desktop nor WSL installed). Next step for user: add those two
+  secrets in GitHub Settings → Secrets → Actions and click "Re-run all jobs" on the `v0.2.1` workflow run
+  (also update `python-version` from `"3.9"` to `"3.12"` in `.github/workflows/ci.yml` via GitHub UI since
+  `ubuntu-latest` 24.04 dropped prebuilt Python 3.9).
